@@ -17,7 +17,7 @@
 # ถ้าเลขใหม่กว่าในเครื่องจะอัปเดตให้เอง (ถ้าไม่ได้แก้ไฟล์เอง) → แก้กฎแล้ว "เพิ่มเลข" ทุกครั้งก่อน push
 # ─────────────────────────────────────────────────────────────────────────────
 
-revision = 5
+revision = 6
 
 [[source]]
 id = "waku"
@@ -125,9 +125,9 @@ name = "Anime-H"
 base = "https://anime-h.net"
 enabled = true
 adult = true
-note = "18+ - series /<id>/<slug>, episodes /play/<id>/<slug>; plays through the hidden browser (gated playlists, see gated.rs) - verified 13 Nov 2026"
+note = "18+ - series /<id>/ or /<id>/<slug>, episodes /play/<id>/<slug>; plays through the hidden browser (gated playlists, see gated.rs) - verified 13 Nov 2026"
 latest_paths = ["/"]
 search_path = "/?s={q}"
-series_path = '^/\d+/[^/]+/?$'
+series_path = '^/\d+(/[^/]+)?/?$'
 episode_path = '^/play/[^/]+/'
 title_strip = '\s*(ตอนที่|ซับไทย|พากย์ไทย|EP\.?\s*\d).*$'
