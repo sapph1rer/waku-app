@@ -1,0 +1,6 @@
+.gradle/
+.kotlin/
+build/
+app/build/
+rust/target/
+local.properties

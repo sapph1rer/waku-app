@@ -69,15 +69,27 @@ fn parse(url: &str) -> Option<(String, String)> {
 
 /// Playable local master playlist for a gated player page, or None (no browser helper, or it failed).
 /// Returns (url, best height).
-pub fn resolve(player_page: &str, referer: &str, log: &dyn Fn(String)) -> Option<(String, Option<u32>)> {
+pub fn resolve(http: &crate::http::Http, player_page: &str, referer: &str, log: &dyn Fn(String)) -> Option<(String, Option<u32>)> {
     let (origin, id) = parse(player_page)?;
-    let b = browser()?;
     let page = format!("{origin}/v/{id}");
-    // loads the page, so that the playlists can be asked for from inside it
-    let _ = b.sniff(&page, referer);
     let master_url = format!("{origin}/file/{id}/");
-    let master = b.fetch(&master_url, Some(&page)).ok()?;
-    if !master.trim_start().starts_with("#EXTM3U") {
+    let playlist = |x: &String| x.trim_start().starts_with("#EXTM3U");
+    // plain first: `Accept: */*` and the outer page as Referer (the player page, or Accept text/html, answers "null")
+    let loaded = std::cell::Cell::new(false);
+    let get = |url: &str| -> Option<String> {
+        if !loaded.get()
+            && let Some(t) = http.peek(url, referer, &[], 1 << 20).ok().map(|r| String::from_utf8_lossy(&r.2).into_owned()).filter(playlist)
+        {
+            return Some(t);
+        }
+        let b = browser()?;
+        if !loaded.replace(true) {
+            let _ = b.sniff(&page, referer);
+        }
+        b.fetch(url, Some(&page)).ok()
+    };
+    let master = get(&master_url)?;
+    if !playlist(&master) {
         log(format!("    gated {id}: master is not a playlist"));
         return None;
     }
@@ -95,7 +107,7 @@ pub fn resolve(player_page: &str, referer: &str, log: &dyn Fn(String)) -> Option
         } else if want_variant && !t.is_empty() && !t.starts_with('#') {
             want_variant = false;
             let v_url = abs(&master_url, t)?;
-            let text = b.fetch(&v_url, Some(&page)).ok().filter(|x| x.trim_start().starts_with("#EXTM3U"))?;
+            let text = get(&v_url).filter(playlist)?;
             let local = publish(&format!("{id}-{i}"), absolutize(&text, &v_url))?;
             out.push(local);
         } else {

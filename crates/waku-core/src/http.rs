@@ -369,7 +369,7 @@ impl Http {
     /// JSON API POST (AniList GraphQL).
     pub fn post_json(&self, url: &str, body: &serde_json::Value) -> Result<serde_json::Value> {
         self.json_call(url, |c| {
-            c.post(url).header("Accept", "application/json").json(body)
+            c.post(url).header("Accept", "application/json").timeout(Duration::from_secs(8)).json(body)
         })
     }
 
@@ -386,9 +386,11 @@ impl Http {
         build: impl Fn(&Client) -> reqwest::blocking::RequestBuilder,
     ) -> Result<serde_json::Value> {
         for attempt in 0..3u64 {
-            let resp = build(&self.c)
-                .send()
-                .with_context(|| format!("request {url}"))?;
+            let resp = match build(&self.c).send() {
+                // a connection that went stale or stalled: a new request usually answers at once
+                Err(e) if attempt == 0 && (e.is_timeout() || e.is_connect() || e.is_request()) => continue,
+                r => r.with_context(|| format!("request {url}"))?,
+            };
             let st = resp.status();
             if st.as_u16() == 429 {
                 let wait = resp

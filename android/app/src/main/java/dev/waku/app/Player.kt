@@ -1,0 +1,377 @@
+package dev.waku.app
+
+import android.app.Activity
+import android.content.Context
+import android.view.GestureDetector
+import android.view.MotionEvent
+import android.widget.Toast
+import android.util.Log
+import android.content.pm.ActivityInfo
+import android.view.View
+import android.view.WindowManager
+import androidx.annotation.OptIn
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.*
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.*
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LifecycleEventEffect
+import androidx.media3.common.MediaItem
+import androidx.media3.common.MimeTypes
+import androidx.media3.common.PlaybackException
+import androidx.media3.common.Player
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.okhttp.OkHttpDataSource
+import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy
+import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.ui.PlayerView
+import kotlinx.coroutines.*
+import kotlinx.coroutines.channels.Channel
+import org.json.JSONObject
+
+/** ExoPlayer plus what one link needs: its headers, and ready / error / ended as events. */
+@OptIn(UnstableApi::class)
+class Engine(context: Context) {
+    private val http = OkHttpDataSource.Factory(Net)
+    val events = Channel<String>(Channel.UNLIMITED)
+    val player: ExoPlayer = ExoPlayer.Builder(context)
+        .setMediaSourceFactory(
+            DefaultMediaSourceFactory(context).setDataSourceFactory(http)
+                // one retry: a dead link should give way to the next one quickly
+                .setLoadErrorHandlingPolicy(DefaultLoadErrorHandlingPolicy(1)),
+        )
+        .setSeekBackIncrementMs(10_000).setSeekForwardIncrementMs(10_000)
+        .build()
+
+    init {
+        player.addListener(object : Player.Listener {
+            override fun onPlaybackStateChanged(playbackState: Int) {
+                if (playbackState == Player.STATE_READY) events.trySend("ready")
+                if (playbackState == Player.STATE_ENDED) events.trySend("ended")
+            }
+
+            override fun onPlayerError(error: PlaybackException) { events.trySend("error ${error.errorCodeName}") }
+        })
+    }
+
+    /** Opens one link (player::candidates on the Rust side): "ready", "ended", "error …" or "timeout". */
+    suspend fun open(c: JSONObject, startMs: Long): String {
+        while (events.tryReceive().isSuccess) Unit
+        val url = c.getString("url")
+        val headers = c.getJSONArray("headers").strings()
+        val hls = c.getBoolean("forceHls") || url.lowercase().substringBefore('?').endsWith(".m3u8")
+        // HLS goes through the loopback proxy (adds the headers, cleans disguised segments)
+        val play = if (hls) Core.ask("proxy", "url" to url, "referrer" to c.getString("referrer"), "userAgent" to c.getString("userAgent"), "headers" to c.getJSONArray("headers")) as String else url
+        http.setUserAgent(c.getString("userAgent"))
+        http.setDefaultRequestProperties(
+            if (hls) emptyMap()
+            else headers.associate { it.substringBefore(':').trim() to it.substringAfter(':').trim() } + ("Referer" to c.getString("referrer")),
+        )
+        player.setMediaItem(MediaItem.Builder().setUri(play).apply { if (hls) setMimeType(MimeTypes.APPLICATION_M3U8) }.build(), startMs)
+        player.prepare()
+        val event = withTimeoutOrNull(20_000) { events.receive() } ?: "timeout"
+        Log.i("waku", "play ${c.getString("source")} ${c.getString("server")} hls=$hls ${url.take(120)} -> $event ${player.playerError?.cause?.message ?: ""}")
+        return event
+    }
+}
+
+@OptIn(UnstableApi::class)
+@Composable
+fun PlayerScreen(nav: Nav, route: Route.Play) {
+    val context = LocalContext.current
+    val activity = context as Activity
+    val detail = route.detail
+    var index by remember { mutableIntStateOf(route.index) }
+    val episode = route.episodes[index]
+    var status by remember { mutableStateOf<String?>("กำลังเตรียม…") }
+    var failed by remember { mutableStateOf(false) }
+    var servers by remember { mutableStateOf<List<JSONObject>>(emptyList()) }
+    var server by remember { mutableStateOf<JSONObject?>(null) }
+    var links by remember { mutableStateOf<List<JSONObject>>(emptyList()) }
+    var forced by remember { mutableStateOf<JSONObject?>(null) } // the server or quality the user picked
+    var forcedHeight by remember { mutableStateOf<Int?>(null) }
+    var attempt by remember { mutableIntStateOf(0) }
+    var controls by remember { mutableStateOf(true) }
+    var menus by remember { mutableIntStateOf(0) } // an open menu keeps the bar it hangs from
+    var skip by remember { mutableStateOf<JSONObject?>(null) }
+    var position by remember { mutableLongStateOf(-1) } // where to go on with the same episode
+
+    var seeked by remember { mutableStateOf<Pair<Int, Long>?>(null) } // seconds, when: the double-tap flash
+    var notified by remember { mutableStateOf("") }
+    val engine = remember { Engine(context) }
+    val player = engine.player
+    val events = engine.events
+
+    fun save(ended: Boolean = false) {
+        val dur = player.duration
+        val pos = player.currentPosition
+        if (dur <= 0 || pos <= 0) return
+        val url = route.episodes[index].getString("url")
+        // its own scope: must finish even when the screen is closing
+        CoroutineScope(Dispatchers.Main).launch {
+            runCatching {
+                Core.ask("progress", "url" to url, "pos" to pos / 1000.0, "dur" to dur / 1000.0, "ended" to ended)
+                Lib.refresh()
+            }
+        }
+    }
+
+    /** Stop, remember where we are, and let the user's choice be tried. */
+    fun retry(st: JSONObject?, height: Int?) {
+        if (player.currentPosition > 0) position = player.currentPosition
+        player.stop()
+        forced = st
+        forcedHeight = height
+        attempt++
+    }
+
+    fun go(to: Int) {
+        save()
+        player.stop()
+        player.clearMediaItems()
+        forced = null
+        forcedHeight = null
+        position = -1
+        servers = emptyList()
+        links = emptyList()
+        server = null
+        index = to
+    }
+
+    DisposableEffect(Unit) {
+        val window = activity.window
+        val bars = WindowInsetsControllerCompat(window, window.decorView)
+        activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        bars.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+        bars.hide(WindowInsetsCompat.Type.systemBars())
+        onDispose {
+            save()
+            player.release()
+            bars.show(WindowInsetsCompat.Type.systemBars())
+            window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+        }
+    }
+    LifecycleEventEffect(Lifecycle.Event.ON_STOP) { player.pause(); save() }
+
+    // find a link that plays: every server of this source, then the same episode on other sources
+    LaunchedEffect(index, attempt) {
+        val ep = route.episodes[index]
+        val source = detail.getString("source")
+        failed = false
+        if (position < 0) position = runCatching { ((Core.ask("resume", "url" to ep.getString("url")) as Number).toDouble() * 1000).toLong() }.getOrDefault(0)
+        var lastError = ""
+        var recorded = false
+
+        /** Plays the stream until the episode ends (true) or none of its links work (false). */
+        suspend fun tryStream(st: JSONObject): Boolean {
+            val name = "${st.getString("source")} · ${st.getString("server")}"
+            status = "กำลังเปิด $name"
+            val all = runCatching { Core.list("candidates", "stream" to st, "title" to detail.getString("title")) }
+                .getOrElse { if (it is CancellationException) throw it; lastError = it.message ?: ""; return false }
+            server = st
+            links = all
+            val wanted = forcedHeight
+            // the same address comes with a few header sets: two tries, then move on (a dead link costs ~5 s each)
+            val tries = all.groupBy { it.getString("url") }.values.flatMap { it.take(2) }
+            for (c in if (wanted == null) tries else tries.sortedByDescending { it.optInt("height") == wanted }) {
+                player.playWhenReady = true
+                var event = runCatching { engine.open(c, position) }.getOrElse { if (it is CancellationException) throw it; it.message ?: "error" }
+                val ok = event == "ready" || event == "ended"
+                runCatching { Core.ask("report", "url" to c.getString("url"), "source" to c.getString("source"), "ok" to ok) }
+                if (!ok) {
+                    lastError = event
+                    player.stop()
+                    continue
+                }
+                status = null
+                val used = st.getString("source")
+                if (used != source && notified != "$index $used") {
+                    notified = "$index $used"
+                    Toast.makeText(context, "$source เล่นตอนนี้ไม่ได้ สลับไป $used", Toast.LENGTH_LONG).show()
+                }
+                if (!recorded) {
+                    recorded = true
+                    val card = JSONObject().put("source", source).put("url", detail.getString("url")).put("title", detail.getString("title")).put("poster", detail.opt("poster") ?: JSONObject.NULL)
+                    runCatching { Core.ask("watched", "card" to card, "ep" to ep); Lib.refresh() }
+                }
+                while (event != "ended") {
+                    event = events.receive()
+                    if (event.startsWith("error")) break
+                }
+                if (event == "ended") return true
+                // dropped mid-way: keep the place and try the next link
+                lastError = event
+                position = player.currentPosition
+                status = "สตรีมหลุด กำลังลองลิงก์อื่น…"
+            }
+            return false
+        }
+
+        status = "กำลังหาเซิร์ฟเวอร์ของ ${ep.getString("label")}…"
+        var done = false
+        forced?.let { done = tryStream(it) }
+        if (!done) {
+            runCatching { Core.list("streams", "source" to source, "url" to ep.getString("url")) }
+                .onSuccess { list ->
+                    servers = list
+                    for (st in list) if (tryStream(st)) { done = true; break }
+                }
+                .onFailure { if (it is CancellationException) throw it; lastError = it.message ?: "" }
+        }
+        if (!done) {
+            status = "กำลังหาตอนเดียวกันจากเว็บอื่น…"
+            val others = runCatching { Core.list("alternatives", "detail" to detail, "ep" to ep) }.getOrElse { if (it is CancellationException) throw it; emptyList() }
+            for (o in others) {
+                val list = runCatching { Core.list("streams", "source" to o.getString("source"), "url" to o.getString("url")) }.getOrElse { if (it is CancellationException) throw it; emptyList() }
+                if (list.isNotEmpty()) servers = list
+                for (st in list) if (tryStream(st)) { done = true; break }
+                if (done) break
+            }
+        }
+        if (!done) {
+            failed = true
+            status = "หาลิงก์ที่เล่นได้ไม่เจอ\n${lastError.lineSequence().first()}"
+        } else {
+            save(ended = true)
+            if (Prefs.autoNext && index + 1 < route.episodes.size) go(index + 1)
+        }
+    }
+
+    // skip openings / endings by themselves (AniSkip), once each
+    LaunchedEffect(index) {
+        skip = null
+        val num = route.episodes[index].optDouble("num")
+        if (num % 1.0 != 0.0) return@LaunchedEffect
+        while (player.duration <= 0) delay(500)
+        val times = runCatching {
+            val meta = Core.obj("meta", "title" to detail.getString("title"), "url" to detail.getString("url"), "eps" to route.episodes.size)
+            Core.list("skips", "malId" to meta.getLong("mal_id"), "ep" to num.toInt(), "len" to player.duration / 1000.0)
+        }.getOrElse { if (it is CancellationException) throw it; emptyList() }
+        val done = HashSet<Int>()
+        while (times.isNotEmpty()) {
+            val at = player.currentPosition / 1000.0
+            val i = times.indexOfFirst { at >= it.getDouble("start") && at < it.getDouble("end") - 1 }
+            skip = times.getOrNull(i)
+            if (i >= 0 && Prefs.autoSkip && done.add(i)) player.seekTo((times[i].getDouble("end") * 1000).toLong())
+            delay(500)
+        }
+    }
+    LaunchedEffect(Unit) { while (true) { delay(5000); if (player.isPlaying) save() } }
+
+    Box(Modifier.fillMaxSize().background(Color.Black)) {
+        AndroidView(
+            { ctx ->
+                PlayerView(ctx).apply {
+                    this.player = player
+                    setShowNextButton(false)
+                    setShowPreviousButton(false)
+                    setShowBuffering(PlayerView.SHOW_BUFFERING_WHEN_PLAYING)
+                    setControllerVisibilityListener(PlayerView.ControllerVisibilityListener { controls = it == View.VISIBLE })
+                    // tap: controls; double tap on a side: 10 s back / forward; in the middle: pause
+                    val view = this
+                    val gestures = GestureDetector(ctx, object : GestureDetector.SimpleOnGestureListener() {
+                        override fun onDown(e: MotionEvent) = true
+
+                        override fun onSingleTapConfirmed(e: MotionEvent): Boolean {
+                            if (view.isControllerFullyVisible) view.hideController() else view.showController()
+                            return true
+                        }
+
+                        override fun onDoubleTap(e: MotionEvent): Boolean {
+                            val side = if (e.x < view.width * 0.4f) -1 else if (e.x > view.width * 0.6f) 1 else 0
+                            if (side < 0) player.seekBack() else if (side > 0) player.seekForward() else if (player.isPlaying) player.pause() else player.play()
+                            if (side != 0) seeked = side * 10 to e.eventTime
+                            return true
+                        }
+                    })
+                    setOnTouchListener { _, e -> gestures.onTouchEvent(e); true }
+                }
+            },
+            Modifier.fillMaxSize(),
+            // no transport buttons under the loading spinner
+            update = { it.useController = status == null },
+        )
+
+        LaunchedEffect(seeked) { if (seeked != null) { delay(600); seeked = null } }
+        var shown by remember { mutableIntStateOf(10) } // kept while fading out
+        seeked?.let { shown = it.first }
+        AnimatedVisibility(
+            seeked != null, Modifier.align(if (shown < 0) Alignment.CenterStart else Alignment.CenterEnd).padding(horizontal = 72.dp),
+            enter = fadeIn() + scaleIn(), exit = fadeOut() + scaleOut(),
+        ) {
+            Text(
+                if (shown < 0) "« 10 วินาที" else "10 วินาที »", color = Color.White,
+                modifier = Modifier.background(Color(0x99000000), CircleShape).padding(horizontal = 18.dp, vertical = 12.dp),
+            )
+        }
+
+        status?.let {
+            Column(Modifier.align(Alignment.Center).padding(32.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                if (!failed) CircularProgressIndicator()
+                Text(it, color = Color.White, modifier = Modifier.padding(top = 12.dp), maxLines = 4, overflow = TextOverflow.Ellipsis)
+                if (failed) TextButton({ retry(null, null) }) { Text("ลองใหม่") }
+            }
+        }
+
+        AnimatedVisibility(controls || status != null || menus > 0, enter = fadeIn(), exit = fadeOut()) {
+            Row(Modifier.fillMaxWidth().background(Color(0x99000000)).displayCutoutPadding(), verticalAlignment = Alignment.CenterVertically) {
+                IconButton({ nav.back() }) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "กลับ", tint = Color.White) }
+                Column(Modifier.weight(1f)) {
+                    Text(detail.getString("title"), color = Color.White, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text(listOfNotNull(episode.getString("label"), server?.str("source"), server?.str("server")).joinToString(" · "), color = Muted, fontSize = 12.sp)
+                }
+                Menu(Icons.Default.Dns, "เซิร์ฟเวอร์", { menus += it }, servers.map { it.getString("server") to { retry(it, null) } })
+                val heights = links.mapNotNull { it.optInt("height").takeIf { h -> h > 0 } }.distinct()
+                if (heights.size > 1) Menu(Icons.Default.HighQuality, "ความชัด", { menus += it }, heights.map { h -> "${h}p" to { retry(server, h) } })
+                IconButton({ go(index - 1) }, enabled = index > 0) { Icon(Icons.Default.SkipPrevious, "ตอนก่อนหน้า") }
+                IconButton({ go(index + 1) }, enabled = index + 1 < route.episodes.size) { Icon(Icons.Default.SkipNext, "ตอนถัดไป") }
+            }
+        }
+
+        AnimatedVisibility(skip != null, Modifier.align(Alignment.BottomEnd).padding(end = 32.dp, bottom = 88.dp), enter = slideInHorizontally { it } + fadeIn(), exit = fadeOut()) {
+            val s = skip
+            Button({ s?.let { player.seekTo((it.getDouble("end") * 1000).toLong()) } }) {
+                Text(if (s?.optString("kind")?.contains("ed") == true) "ข้ามเพลงปิด" else "ข้ามเพลงเปิด")
+            }
+        }
+    }
+}
+
+@Composable
+private fun Menu(icon: ImageVector, label: String, opened: (Int) -> Unit, items: List<Pair<String, () -> Unit>>) {
+    var open by remember { mutableStateOf(false) }
+    if (open) DisposableEffect(Unit) {
+        opened(1)
+        onDispose { opened(-1) }
+    }
+    Box {
+        IconButton({ open = true }, enabled = items.isNotEmpty()) { Icon(icon, label) }
+        DropdownMenu(open, { open = false }) {
+            items.forEach { (name, pick) -> DropdownMenuItem({ Text(name) }, { open = false; pick() }) }
+        }
+    }
+}
