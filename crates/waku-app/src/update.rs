@@ -102,8 +102,18 @@ pub fn parse_release(v: &serde_json::Value) -> Result<Release> {
     })
 }
 
+/// Newest release: the GitHub API first (has the notes); if it refuses (60 requests/hour per IP,
+/// easily used up on shared VPN/WARP addresses), the github.com release pages instead.
 pub fn latest_release(http: &waku_core::http::Http, repo: &str) -> Result<Release> {
-    let url = format!("https://api.github.com/repos/{}/releases/latest", repo.trim().trim_matches('/'));
+    let repo = repo.trim().trim_matches('/');
+    match latest_from_api(http, repo) {
+        Ok(r) => Ok(r),
+        Err(api) => latest_from_web(repo).with_context(|| format!("{api:#}")),
+    }
+}
+
+fn latest_from_api(http: &waku_core::http::Http, repo: &str) -> Result<Release> {
+    let url = format!("https://api.github.com/repos/{repo}/releases/latest");
     let v = http
         .get_json(&url, &[("Accept", "application/vnd.github+json"), ("X-GitHub-Api-Version", "2022-11-28")])
         .with_context(|| format!("GitHub {repo}"))?;
@@ -113,6 +123,35 @@ pub fn latest_release(http: &waku_core::http::Http, repo: &str) -> Result<Releas
         bail!("GitHub: {m}");
     }
     parse_release(&v)
+}
+
+/// `/releases/latest` redirects to `/releases/tag/<tag>`; the asset list comes from `expanded_assets`.
+fn latest_from_web(repo: &str) -> Result<Release> {
+    let c = client();
+    let resp = c.get(format!("https://github.com/{repo}/releases/latest")).send()?.error_for_status()?;
+    let page = resp.url().to_string();
+    let tag = page
+        .rsplit_once("/releases/tag/")
+        .map(|(_, t)| t.trim_end_matches('/').to_string())
+        .filter(|t| !t.is_empty())
+        .ok_or_else(|| anyhow!("no releases yet"))?;
+    let html = c.get(format!("https://github.com/{repo}/releases/expanded_assets/{tag}")).send()?.error_for_status()?.text()?;
+    parse_release(&web_release_json(repo, &tag, &page, &html))
+}
+
+/// The API's release shape, built from the release page's asset links (sizes and notes unknown).
+fn web_release_json(repo: &str, tag: &str, page: &str, assets_html: &str) -> serde_json::Value {
+    let prefix = format!("/{repo}/releases/download/{tag}/");
+    let mut assets: Vec<serde_json::Value> = vec![];
+    for part in assets_html.split("href=\"").skip(1) {
+        let href = part.split('"').next().unwrap_or("");
+        if let Some(name) = href.strip_prefix(&prefix)
+            && !assets.iter().any(|a| a["name"] == name)
+        {
+            assets.push(serde_json::json!({ "name": name, "browser_download_url": format!("https://github.com{href}") }));
+        }
+    }
+    serde_json::json!({ "tag_name": tag, "html_url": page, "body": "", "assets": assets })
 }
 
 fn client() -> reqwest::blocking::Client {
@@ -536,6 +575,26 @@ impl WakuApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn release_from_web_page() {
+        let html = r#"<a href="/o/r/releases/download/v9.1.0/waku-windows-x64.zip">x</a>
+            <a href="/o/r/releases/download/v9.1.0/waku-windows-x64.zip.sha256">y</a>
+            <a href="/o/r/archive/refs/tags/v9.1.0.zip">src</a>"#;
+        let r = parse_release(&web_release_json("o/r", "v9.1.0", "https://github.com/o/r/releases/tag/v9.1.0", html)).unwrap();
+        assert_eq!(r.version, (9, 1, 0));
+        assert_eq!(r.asset_name, "waku-windows-x64.zip");
+        assert_eq!(r.asset_url.as_deref(), Some("https://github.com/o/r/releases/download/v9.1.0/waku-windows-x64.zip"));
+        assert!(r.sha_url.unwrap().ends_with(".zip.sha256"));
+    }
+
+    /// Hits github.com: `cargo test -p waku-app web_fallback_live -- --ignored`
+    #[test]
+    #[ignore]
+    fn web_fallback_live() {
+        let r = latest_from_web("sapph1rer/waku-app").unwrap();
+        assert!(r.asset_url.is_some() && r.sha_url.is_some(), "{r:?}");
+    }
 
     #[test]
     fn versions() {

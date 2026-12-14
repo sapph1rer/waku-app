@@ -5,6 +5,10 @@ plugins {
     id("org.jetbrains.kotlin.plugin.compose")
 }
 
+// the release key lives outside the repository; without it (another PC) the build is debug-signed: do not publish that
+val keyDir = File(System.getProperty("user.home"), ".waku")
+val keyFile = File(keyDir, "waku-release.jks")
+
 android {
     namespace = "dev.waku.app"
     compileSdk { version = release(37) { minorApiLevel = 1 } }
@@ -13,13 +17,21 @@ android {
         applicationId = "dev.waku.app"
         minSdk = 26
         targetSdk = 36
-        versionCode = 1
-        versionName = "0.1.0"
+        versionCode = 2
+        versionName = "0.2.0"
         ndk { abiFilters += listOf("arm64-v8a", "x86_64") }
     }
+    signingConfigs {
+        if (keyFile.exists()) create("release") {
+            val secret = keyDir.resolve("signing.properties").readLines().first { it.startsWith("storePassword=") }.substringAfter('=')
+            storeFile = keyFile
+            storePassword = secret
+            keyAlias = "waku"
+            keyPassword = secret
+        }
+    }
     buildTypes {
-        // shortcut: signed with the debug key for sideloading; use a real keystore before publishing
-        release { signingConfig = signingConfigs.getByName("debug") }
+        release { signingConfig = signingConfigs.getByName(if (keyFile.exists()) "release" else "debug") }
     }
     buildFeatures { compose = true }
 }

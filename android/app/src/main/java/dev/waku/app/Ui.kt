@@ -1,5 +1,9 @@
 package dev.waku.app
 
+import kotlinx.coroutines.async
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.CoroutineScope
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
@@ -112,6 +116,26 @@ private val cache = HashMap<String, Any>() // answers fetched in this run
 
 fun clearCache() = cache.clear()
 
+private val running = HashMap<String, Deferred<Result<Any>>>()
+
+/** One request per key, however many screens ask; it goes on when the screen that asked is left. Main thread only. */
+private fun fetch(key: String, block: suspend () -> Any): Deferred<Result<Any>> = running.getOrPut(key) {
+    CoroutineScope(Dispatchers.Main).async {
+        val r = runCatching { block() }
+        r.getOrNull()?.let {
+            cache[key] = it
+            DataCache.write(key, it)
+        }
+        running.remove(key)
+        r
+    }
+}
+
+/** Get a screen's answer ready before it is opened. */
+fun prefetch(key: String, block: suspend () -> Any) {
+    if (!cache.containsKey(key)) fetch(key, block)
+}
+
 /** Shows the saved answer at once (if any) and fetches a fresh one, once per run. */
 @Composable
 fun <T : Any> load(key: String, block: suspend () -> T): Load<T> {
@@ -119,13 +143,8 @@ fun <T : Any> load(key: String, block: suspend () -> T): Load<T> {
     @Suppress("UNCHECKED_CAST")
     var value by remember(key) { mutableStateOf(((cache[key] ?: DataCache.read(key)) as T?)?.let { Result.success(it) }) }
     LaunchedEffect(key, attempt) {
-        if (cache.containsKey(key)) return@LaunchedEffect
-        val r = runCatching { block() }
-        r.exceptionOrNull()?.let { if (it is CancellationException) throw it }
-        r.getOrNull()?.let {
-            cache[key] = it
-            DataCache.write(key, it)
-        }
+        @Suppress("UNCHECKED_CAST")
+        val r = (cache[key]?.let { Result.success(it) } ?: fetch(key, block).await()) as Result<T>
         // offline: keep showing the saved one
         if (r.isSuccess || value == null) value = r
     }

@@ -2,21 +2,19 @@ package dev.waku.app
 
 import android.app.Activity
 import android.content.Context
-import android.view.GestureDetector
-import android.view.MotionEvent
 import android.widget.Toast
 import android.util.Log
 import android.content.pm.ActivityInfo
-import android.view.View
 import android.view.WindowManager
 import androidx.annotation.OptIn
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
-import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.animation.slideInHorizontally
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.material.icons.Icons
@@ -118,7 +116,11 @@ fun PlayerScreen(nav: Nav, route: Route.Play) {
     var skip by remember { mutableStateOf<JSONObject?>(null) }
     var position by remember { mutableLongStateOf(-1) } // where to go on with the same episode
 
-    var seeked by remember { mutableStateOf<Pair<Int, Long>?>(null) } // seconds, when: the double-tap flash
+    var playing by remember { mutableStateOf(false) }
+    var buffering by remember { mutableStateOf(false) }
+    var time by remember { mutableStateOf(Triple(0L, 0L, 0L)) } // position, buffered, duration
+    var scrubbing by remember { mutableStateOf(false) }
+    var touched by remember { mutableIntStateOf(0) } // restarts the auto-hide
     var notified by remember { mutableStateOf("") }
     val engine = remember { Engine(context) }
     val player = engine.player
@@ -281,53 +283,57 @@ fun PlayerScreen(nav: Nav, route: Route.Play) {
         }
     }
     LaunchedEffect(Unit) { while (true) { delay(5000); if (player.isPlaying) save() } }
+    LaunchedEffect(Unit) {
+        while (true) {
+            playing = player.playWhenReady
+            buffering = player.playbackState == Player.STATE_BUFFERING
+            time = Triple(player.currentPosition, player.bufferedPosition, player.duration.coerceAtLeast(0))
+            delay(200)
+        }
+    }
+    // the controls go away by themselves while the video runs
+    LaunchedEffect(controls, playing, scrubbing, menus, touched) {
+        if (controls && playing && !scrubbing && menus == 0) { delay(3500); controls = false }
+    }
+
+    fun jump(seconds: Int) {
+        if (status != null) return
+        player.seekTo((player.currentPosition + seconds * 1000).coerceIn(0, player.duration.coerceAtLeast(0)))
+        time = time.copy(first = player.currentPosition)
+        touched++
+    }
+    fun pause() {
+        if (status != null) return
+        player.playWhenReady = !player.playWhenReady
+        playing = player.playWhenReady
+    }
 
     Box(Modifier.fillMaxSize().background(Color.Black)) {
         AndroidView(
-            { ctx ->
-                PlayerView(ctx).apply {
-                    this.player = player
-                    setShowNextButton(false)
-                    setShowPreviousButton(false)
-                    setShowBuffering(PlayerView.SHOW_BUFFERING_WHEN_PLAYING)
-                    setControllerVisibilityListener(PlayerView.ControllerVisibilityListener { controls = it == View.VISIBLE })
-                    // tap: controls; double tap on a side: 10 s back / forward; in the middle: pause
-                    val view = this
-                    val gestures = GestureDetector(ctx, object : GestureDetector.SimpleOnGestureListener() {
-                        override fun onDown(e: MotionEvent) = true
-
-                        override fun onSingleTapConfirmed(e: MotionEvent): Boolean {
-                            if (view.isControllerFullyVisible) view.hideController() else view.showController()
-                            return true
-                        }
-
-                        override fun onDoubleTap(e: MotionEvent): Boolean {
-                            val side = if (e.x < view.width * 0.4f) -1 else if (e.x > view.width * 0.6f) 1 else 0
-                            if (side < 0) player.seekBack() else if (side > 0) player.seekForward() else if (player.isPlaying) player.pause() else player.play()
-                            if (side != 0) seeked = side * 10 to e.eventTime
-                            return true
-                        }
-                    })
-                    setOnTouchListener { _, e -> gestures.onTouchEvent(e); true }
-                }
-            },
+            { ctx -> PlayerView(ctx).apply { this.player = player; useController = false } },
             Modifier.fillMaxSize(),
-            // no transport buttons under the loading spinner
-            update = { it.useController = status == null },
+        )
+        PlayerGestures(
+            onTap = { controls = !controls }, onJump = ::jump, onPause = ::pause,
+            time = { if (status == null) player.currentPosition to player.duration.coerceAtLeast(0) else 0L to 0L },
+            onSeek = { player.seekTo(it); time = time.copy(first = it) },
         )
 
-        LaunchedEffect(seeked) { if (seeked != null) { delay(600); seeked = null } }
-        var shown by remember { mutableIntStateOf(10) } // kept while fading out
-        seeked?.let { shown = it.first }
+        val bars = controls || status != null || menus > 0
+        AnimatedVisibility(controls && status == null, enter = fadeIn(), exit = fadeOut()) {
+            Box(Modifier.fillMaxSize().background(Color(0x40000000)))
+        }
         AnimatedVisibility(
-            seeked != null, Modifier.align(if (shown < 0) Alignment.CenterStart else Alignment.CenterEnd).padding(horizontal = 72.dp),
-            enter = fadeIn() + scaleIn(), exit = fadeOut() + scaleOut(),
+            controls && status == null, Modifier.align(Alignment.Center),
+            enter = fadeIn() + scaleIn(initialScale = 0.85f), exit = fadeOut() + scaleOut(targetScale = 0.85f),
         ) {
-            Text(
-                if (shown < 0) "« 10 วินาที" else "10 วินาที »", color = Color.White,
-                modifier = Modifier.background(Color(0x99000000), CircleShape).padding(horizontal = 18.dp, vertical = 12.dp),
+            CenterButtons(
+                playing, ::jump, { pause(); touched++ },
+                previous = if (index > 0) ({ go(index - 1) }) else null,
+                next = if (index + 1 < route.episodes.size) ({ go(index + 1) }) else null, Modifier,
             )
         }
+        if (status == null && buffering && !controls) CircularProgressIndicator(Modifier.align(Alignment.Center), color = Accent)
 
         status?.let {
             Column(Modifier.align(Alignment.Center).padding(32.dp), horizontalAlignment = Alignment.CenterHorizontally) {
@@ -337,8 +343,11 @@ fun PlayerScreen(nav: Nav, route: Route.Play) {
             }
         }
 
-        AnimatedVisibility(controls || status != null || menus > 0, enter = fadeIn(), exit = fadeOut()) {
-            Row(Modifier.fillMaxWidth().background(Color(0x99000000)).displayCutoutPadding(), verticalAlignment = Alignment.CenterVertically) {
+        AnimatedVisibility(
+            bars, Modifier.align(Alignment.TopCenter),
+            enter = slideInVertically { -it } + fadeIn(), exit = slideOutVertically { -it } + fadeOut(),
+        ) {
+            Row(Modifier.fillMaxWidth().background(scrim(top = true)).displayCutoutPadding().padding(bottom = 16.dp), verticalAlignment = Alignment.CenterVertically) {
                 IconButton({ nav.back() }) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "กลับ", tint = Color.White) }
                 Column(Modifier.weight(1f)) {
                     Text(detail.getString("title"), color = Color.White, maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -347,9 +356,21 @@ fun PlayerScreen(nav: Nav, route: Route.Play) {
                 Menu(Icons.Default.Dns, "เซิร์ฟเวอร์", { menus += it }, servers.map { it.getString("server") to { retry(it, null) } })
                 val heights = links.mapNotNull { it.optInt("height").takeIf { h -> h > 0 } }.distinct()
                 if (heights.size > 1) Menu(Icons.Default.HighQuality, "ความชัด", { menus += it }, heights.map { h -> "${h}p" to { retry(server, h) } })
-                IconButton({ go(index - 1) }, enabled = index > 0) { Icon(Icons.Default.SkipPrevious, "ตอนก่อนหน้า") }
-                IconButton({ go(index + 1) }, enabled = index + 1 < route.episodes.size) { Icon(Icons.Default.SkipNext, "ตอนถัดไป") }
+                if (status != null) {
+                    IconButton({ go(index - 1) }, enabled = index > 0) { Icon(Icons.Default.SkipPrevious, "ตอนก่อนหน้า") }
+                    IconButton({ go(index + 1) }, enabled = index + 1 < route.episodes.size) { Icon(Icons.Default.SkipNext, "ตอนถัดไป") }
+                }
             }
+        }
+        AnimatedVisibility(
+            controls && status == null, Modifier.align(Alignment.BottomCenter),
+            enter = slideInVertically { it } + fadeIn(), exit = slideOutVertically { it } + fadeOut(),
+        ) {
+            SeekBar(
+                time.first, time.second, time.third, { scrubbing = it },
+                { player.seekTo(it); time = time.copy(first = it); touched++ },
+                Modifier.fillMaxWidth().background(scrim(top = false)).displayCutoutPadding().padding(start = 24.dp, end = 24.dp, top = 24.dp, bottom = 10.dp),
+            )
         }
 
         AnimatedVisibility(skip != null, Modifier.align(Alignment.BottomEnd).padding(end = 32.dp, bottom = 88.dp), enter = slideInHorizontally { it } + fadeIn(), exit = fadeOut()) {

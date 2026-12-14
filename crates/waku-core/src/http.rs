@@ -369,7 +369,7 @@ impl Http {
     /// JSON API POST (AniList GraphQL).
     pub fn post_json(&self, url: &str, body: &serde_json::Value) -> Result<serde_json::Value> {
         self.json_call(url, |c| {
-            c.post(url).header("Accept", "application/json").timeout(Duration::from_secs(8)).json(body)
+            c.post(url).header("Accept", "application/json").timeout(Duration::from_secs(15)).json(body)
         })
     }
 

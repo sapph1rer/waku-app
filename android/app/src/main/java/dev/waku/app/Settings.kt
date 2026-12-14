@@ -92,6 +92,8 @@ fun SettingsScreen(nav: Nav) {
 
             Head("แหล่ง")
             Toggle("แหล่ง 18+", "เนื้อหาสำหรับผู้ใหญ่ อายุ 18 ปีขึ้นไปเท่านั้น", Prefs.adult) { if (it) confirm = true else setAdult(false) }
+            Head("ตรวจสอบ")
+            Text("ลองเปิดวิดีโอจากทุกแหล่งโดยไม่แสดงภาพ ใช้เวลาหลายนาที", color = Muted, fontSize = 12.sp, modifier = Modifier.padding(bottom = 8.dp))
             OutlinedButton({
                 scope.launch {
                     checking = true

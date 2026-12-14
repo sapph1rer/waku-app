@@ -141,11 +141,32 @@ fn dispatch(op: &str, a: &Value) -> Result<Value> {
             json!(screened(&m, m.latest(&str_of(a, "source"), arg(a, "page")?)?))
         }
         // every source's answers, interleaved so each source's best hit comes first
-        "search" => {
+        // one source at a time, so that the app can show answers as they come in
+        "searchSource" => {
             let m = mgr()?;
-            let lists: Vec<Vec<AnimeCard>> = m.search_all(&str_of(a, "q")).into_iter().filter_map(|x| x.1.ok()).map(|l| screened(&m, l)).collect();
-            let longest = lists.iter().map(Vec::len).max().unwrap_or(0);
-            json!((0..longest).flat_map(|i| lists.iter().filter_map(move |l| l.get(i))).collect::<Vec<_>>())
+            json!(screened(&m, m.search(&str_of(a, "source"), &str_of(a, "q"))?))
+        }
+        // best matches first; loose (typo) matches only when nothing matches properly
+        "rank" => {
+            let q = str_of(a, "q");
+            let alt = str_of(a, "alt");
+            let cards: Vec<AnimeCard> = arg(a, "cards")?;
+            let score = |c: &AnimeCard| {
+                let slug = c.url.trim_end_matches('/').rsplit('/').next().unwrap_or("").replace('-', " ");
+                let hay = format!("{} {slug}", c.title);
+                let s = waku_core::text::score(&q, &hay);
+                if alt.is_empty() { s } else { s.max(waku_core::text::score(&alt, &hay)) }
+            };
+            let mut scored: Vec<(f32, AnimeCard)> = cards.into_iter().map(|c| (score(&c), c)).collect();
+            scored.sort_by(|a, b| b.0.total_cmp(&a.0));
+            let good = scored.first().is_some_and(|x| x.0 >= 0.85);
+            let list: Vec<AnimeCard> = scored.into_iter().filter(|x| x.0 >= if good { 0.8 } else { 0.5 }).map(|x| x.1).collect();
+            json!({"items": list, "good": good})
+        }
+        // another spelling to try (romaji), for Thai / mistyped / English titles
+        "suggest" => {
+            let found = anilist::search(mgr()?.http(), &str_of(a, "q"))?;
+            json!(found.first().and_then(|x| x.title_romaji.clone()))
         }
         "detail" => {
             let d = mgr()?.detail(&str_of(a, "source"), &str_of(a, "url"))?;

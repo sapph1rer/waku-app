@@ -1198,7 +1198,15 @@ impl Source for WpSource {
         let mut cards: Vec<AnimeCard> = Vec::new();
         let mut ep_hits: Vec<String> = Vec::new();
         let mut remote_err = None;
+        let has_search = !self.p.search_path.is_empty();
+        if !has_search {
+            cards = self.latest(1)?;
+            cards.retain(|c| score(q, &c.title) >= 0.55);
+        }
         for page in 1..=2u32 {
+            if !has_search {
+                break;
+            }
             let mut u = self.url(&self.p.search_path.replace("{q}", &enc));
             if page > 1 {
                 u = u.replacen("/?", &format!("/page/{page}/?"), 1);
@@ -1267,11 +1275,12 @@ impl Source for WpSource {
                 .filter(|e| !cards.iter().any(|c| c.url == e.0))
                 .take(10)
                 .collect();
-            // straight from the index (no page loads: the poster comes from the metadata / when opened)
-            for e in missing {
-                let title = self.strip_title(&e.1);
-                cards.push(AnimeCard { source: self.p.id.clone(), url: e.0.clone(), title, poster: None, badge: None });
-            }
+            // the index only knows the address: read each page for its real title and poster
+            cards.extend(par_map(&missing, 8, |e| {
+                let (title, poster) = self.get(&e.0).map(|h| head_of(&h, &e.0)).unwrap_or_default();
+                let title = self.strip_title(&title.unwrap_or_else(|| e.1.clone()));
+                AnimeCard { source: self.p.id.clone(), url: e.0.clone(), title, poster, badge: None }
+            }));
         }
 
         if cards.is_empty()
@@ -1282,6 +1291,8 @@ impl Source for WpSource {
         let slug = |u: &str| {
             percent_decode(&path_segs(u).last().cloned().unwrap_or_default()).replace('-', " ")
         };
+        // some themes link their own result page like a series
+        cards.retain(|c| !c.title.starts_with("ผลการค้นหา") && !c.title.starts_with("Search Results"));
         let mut scored: Vec<(f32, AnimeCard)> = cards
             .into_iter()
             .map(|c| (score(q, &format!("{} {}", c.title, slug(&c.url))), c))
@@ -1398,6 +1409,17 @@ impl Source for WpSource {
             ..base
         })
     }
+}
+
+/// A page's own title (`h1`, else `og:title`) and `og:image`.
+fn head_of(html: &str, url: &str) -> (Option<String>, Option<String>) {
+    let doc = Html::parse_document(html);
+    let meta = |name: &str| {
+        let s = sel_must(&format!("meta[property=\"{name}\"]"));
+        doc.select(&s).next().and_then(|m| m.value().attr("content")).map(clean).filter(|t| !t.is_empty())
+    };
+    let title = doc.select(&sel_must("h1")).next().map(|h| clean(&h.text().collect::<String>())).filter(|t| !t.is_empty()).or_else(|| meta("og:title"));
+    (title, meta("og:image").and_then(|p| abs(url, &p)))
 }
 
 #[cfg(test)]

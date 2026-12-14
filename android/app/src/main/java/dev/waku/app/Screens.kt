@@ -13,6 +13,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
@@ -35,6 +36,8 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import org.json.JSONArray
@@ -48,7 +51,7 @@ import java.util.Locale
 sealed interface Route {
     data object Tabs : Route
     data object Settings : Route
-    data class Search(val query: String, val fallback: String? = null) : Route
+    class Search(val query: String, val fallback: String? = null) : Route // not data: each visit starts fresh
     data class Detail(val card: JSONObject) : Route
     data class Play(val detail: JSONObject, val episodes: List<JSONObject>, val index: Int) : Route
 }
@@ -82,6 +85,9 @@ fun WakuApp() {
         runCatching { Lib.refresh() }
         runCatching { Prefs.refresh() }
         runCatching { if (Core.ask("updateRules") == true) clearCache() }
+        // AniList can take seconds: have Browse and On Air ready before they are opened
+        prefetch(SCHEDULE) { schedule() }
+        prefetch("$BROWSE 1") { discover() }
     }
     AnimatedContent(
         nav.stack.size to nav.stack.last(),
@@ -241,25 +247,77 @@ private fun SearchScreen(nav: Nav, route: Route.Search) {
             SearchField(text, { text = it }, { query = text.trim() }, Modifier.weight(1f).padding(end = 12.dp))
         }
         if (query.isEmpty()) return@Column
-        val result = load("search $query") {
-            Core.list("search", "q" to query).ifEmpty {
-                // the sites often list a title by its romaji name only
-                route.fallback?.takeIf { query == route.query }?.let { Core.list("search", "q" to it) } ?: emptyList()
-            }
-        }
-        val r = result.value
-        if (r == null) LinearProgressIndicator(Modifier.fillMaxWidth())
-        r?.exceptionOrNull()?.let { Message(it.message ?: "", result.retry) }
-        r?.getOrNull()?.let { cards ->
-            if (cards.isEmpty()) Message("ไม่พบ \"$query\" — ลองพิมพ์ชื่อสั้นลง หรือชื่ออังกฤษ/โรมาจิ", result.retry)
-            LazyVerticalGrid(grid, contentPadding = gridPad, horizontalArrangement = gap, verticalArrangement = gap) {
-                itemsIndexed(cards) { i, c ->
-                    PosterCard(c.getString("title"), c.str("poster"), Modifier.appear(i), c.str("source")) { nav.open(c) }
-                }
+        var attempt by remember { mutableIntStateOf(0) }
+        val found = remember(query, attempt) { Search(query, route.fallback?.takeIf { query == route.query }) }
+        LaunchedEffect(found) { found.run() }
+        if (found.busy) LinearProgressIndicator(Modifier.fillMaxWidth())
+        found.other?.let { Text("ค้นด้วยชื่อ \"$it\" ด้วย", color = Muted, fontSize = 12.sp, modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp)) }
+        if (!found.busy && found.cards.isEmpty()) Message("ไม่พบ \"$query\" — ลองพิมพ์ชื่อสั้นลง หรือชื่ออังกฤษ/โรมาจิ") { attempt++ }
+        LazyVerticalGrid(grid, contentPadding = gridPad, horizontalArrangement = gap, verticalArrangement = gap) {
+            items(found.cards, key = { it.getString("source") + it.getString("url") }) { c ->
+                PosterCard(c.getString("title"), c.str("poster"), Modifier.animateItem(), c.str("source")) { nav.open(c) }
             }
         }
     }
 }
+
+private val searches = HashMap<String, Search>()
+
+/** Every source at once, best matches shown as they arrive; a second spelling when the first finds little. */
+private class Search(private val query: String, private val fallback: String?) {
+    private val saved = searches[query]
+    var cards: List<JSONObject> by mutableStateOf(saved?.cards ?: emptyList())
+    var other: String? by mutableStateOf(saved?.other)
+    var busy: Boolean by mutableStateOf(saved == null)
+    private val all = LinkedHashMap<String, JSONObject>()
+    private var good = false
+
+    suspend fun run() {
+        if (!busy) return
+        val sources = Core.list("sources").map { it.getString("id") }
+        ask(sources, query)
+        if (!good) {
+            val alt = fallback ?: runCatching { Core.ask("suggest", "q" to query) as? String }.getOrElse { if (it is CancellationException) throw it; null }
+            if (alt != null && !alt.equals(query, ignoreCase = true)) {
+                other = alt
+                ask(sources, alt)
+            }
+        }
+        busy = false
+        if (cards.isNotEmpty()) searches[query] = this
+    }
+
+    private suspend fun ask(sources: List<String>, q: String) = coroutineScope {
+        for (id in sources) launch {
+            val hits = runCatching { Core.list("searchSource", "source" to id, "q" to q) }.getOrElse { if (it is CancellationException) throw it; emptyList() }
+            if (hits.isEmpty()) return@launch
+            for (c in hits) all.putIfAbsent(c.getString("source") + c.getString("url"), c)
+            val ranked = Core.obj("rank", "q" to query, "alt" to (other ?: ""), "cards" to JSONArray(all.values.toList()))
+            good = ranked.getBoolean("good")
+            cards = ranked.getJSONArray("items").objects()
+        }
+    }
+}
+
+private const val SCHEDULE = "schedule week"
+private const val BROWSE = "browse  TRENDING_DESC    0 "
+
+private suspend fun schedule(): List<JSONObject> {
+    val from = LocalDate.now().atStartOfDay(ZoneId.systemDefault()).toEpochSecond()
+    return Core.list("schedule", "from" to from, "to" to from + 7 * 86400)
+}
+
+private suspend fun discover(
+    search: String = "", sort: String = "TRENDING_DESC", genre: String = "", format: String = "",
+    season: String = "", status: String = "", year: Int = 0, page: Int = 1,
+): JSONObject = Core.obj(
+    "discover", "search" to search, "sort" to sort, "page" to page,
+    "genres" to JSONArray(listOfNotNull(genre.ifEmpty { null })), "formats" to JSONArray(listOfNotNull(format.ifEmpty { null })),
+    "season" to season.ifEmpty { null }, "status" to status.ifEmpty { null }, "year" to year.takeIf { it > 0 },
+)
+
+private fun anilistError(e: Throwable) =
+    if (e.message?.contains("anilist", ignoreCase = true) == true) "AniList (แหล่งข้อมูลอนิเมะ) ตอบช้าหรือล่มอยู่ ลองใหม่อีกครั้ง" else e.message ?: ""
 
 @Composable
 private fun <T> Chip(label: String, value: T, options: List<Pair<T, String>>, onPick: (T) -> Unit) {
@@ -303,13 +361,7 @@ private fun Browse(nav: Nav) {
     var page by remember(key) { mutableIntStateOf(1) }
     val pages = remember(key) { mutableStateMapOf<Int, List<JSONObject>>() }
     var more by remember(key) { mutableStateOf(true) }
-    val result = load("$key $page") {
-        Core.obj(
-            "discover", "search" to search, "sort" to sort, "page" to page,
-            "genres" to JSONArray(listOfNotNull(genre.ifEmpty { null })), "formats" to JSONArray(listOfNotNull(format.ifEmpty { null })),
-            "season" to season.ifEmpty { null }, "status" to status.ifEmpty { null }, "year" to year.takeIf { it > 0 },
-        )
-    }
+    val result = load("$key $page") { discover(search, sort, genre, format, season, status, year, page) }
     LaunchedEffect(result.value) {
         result.value?.getOrNull()?.let { r ->
             pages[page] = r.getJSONArray("items").objects()
@@ -322,7 +374,10 @@ private fun Browse(nav: Nav) {
     LaunchedEffect(nearEnd, pages.size) { if (nearEnd && more && pages.containsKey(page)) page++ }
 
     if (result.value == null) LinearProgressIndicator(Modifier.fillMaxWidth())
-    result.value?.exceptionOrNull()?.let { Message(it.message ?: "", result.retry) }
+    result.value?.exceptionOrNull()?.let { Message(anilistError(it), result.retry) }
+    if (items.isEmpty() && result.value == null) return LazyVerticalGrid(grid, contentPadding = gridPad, horizontalArrangement = gap, verticalArrangement = gap) {
+        items(12) { Box(Modifier.aspectRatio(0.7f).clip(RoundedCornerShape(10.dp)).shimmer()) }
+    }
     LazyVerticalGrid(grid, state = state, contentPadding = gridPad, horizontalArrangement = gap, verticalArrangement = gap) {
         itemsIndexed(items) { i, m ->
             val romaji = m.str("title_romaji")
@@ -376,12 +431,10 @@ private fun OnAir(nav: Nav) {
             Tab(day == d, { day = d }, text = { Text(if (d == 0) "วันนี้" else date.format(DateTimeFormatter.ofPattern("EEE d", Locale.forLanguageTag("th")))) })
         }
     }
-    val week = load("air $today") {
-        val from = today.atStartOfDay(zone).toEpochSecond()
-        Core.list("schedule", "from" to from, "to" to from + 7 * 86400)
-    }
+    // one saved copy whatever the date: yesterday's still covers six of today's seven days
+    val week = load(SCHEDULE) { schedule() }
     val r = week.value ?: return LinearProgressIndicator(Modifier.fillMaxWidth())
-    r.exceptionOrNull()?.let { return Message(it.message ?: "", week.retry) }
+    r.exceptionOrNull()?.let { return Message(anilistError(it), week.retry) }
     AnimatedContent(day, transitionSpec = {
         val dir = if (targetState > initialState) 1 else -1
         (slideInHorizontally { dir * it / 3 } + fadeIn()) togetherWith (slideOutHorizontally { -dir * it / 3 } + fadeOut())
@@ -422,7 +475,9 @@ private fun DetailScreen(nav: Nav, card: JSONObject) {
     val resume = track.firstOrNull { it.getString("url") == last?.str("ep_url") }
     val current = if (season in seasons) season else resume?.optInt("season") ?: seasons.firstOrNull() ?: 0
     val shown = track.filter { it.optInt("season") == current }
-    val epTitles = remember(meta) { meta?.optJSONArray("eps").objects().associateBy { it.optInt("number") } }
+    val epMeta = remember(meta) { meta?.optJSONArray("eps").objects().associateBy { it.optInt("number") } }
+    // for episodes without their own picture
+    val fallback = meta?.str("banner_url") ?: d?.str("poster") ?: card.str("poster")
 
     fun play(ep: JSONObject) {
         val full = d ?: return
@@ -488,13 +543,21 @@ private fun DetailScreen(nav: Nav, card: JSONObject) {
         itemsIndexed(shown, key = { _, e -> e.getString("url") }) { i, e ->
             val epUrl = e.getString("url")
             val num = e.optDouble("num")
-            val name = if (num % 1.0 == 0.0) epTitles[num.toInt()]?.str("title") else null
+            val info = if (num % 1.0 == 0.0) epMeta[num.toInt()] else null
+            val name = info?.str("title")
+            val preview = info?.str("thumbnail")
             Column(Modifier.fillMaxWidth().padding(16.dp, 4.dp).clip(RoundedCornerShape(10.dp)).background(Panel).bounceClick { play(e) }) {
-                Row(Modifier.fillMaxWidth().padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Icon(Icons.Default.PlayCircle, null, tint = if (epUrl == last?.str("ep_url")) Accent else Muted)
-                    Column(Modifier.padding(start = 12.dp)) {
-                        Text(e.getString("label"))
-                        name?.let { Text(it, color = Muted, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis) }
+                Row(Modifier.fillMaxWidth().padding(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Box(Modifier.width(128.dp).aspectRatio(16f / 9f).clip(RoundedCornerShape(8.dp)), contentAlignment = Alignment.Center) {
+                        Poster(preview ?: fallback, Modifier.fillMaxSize().graphicsLayer { alpha = if (preview != null) 1f else 0.45f })
+                        Box(Modifier.size(30.dp).background(Color(0x88000000), CircleShape), contentAlignment = Alignment.Center) {
+                            Icon(Icons.Default.PlayArrow, null, tint = if (epUrl == last?.str("ep_url")) Accent else Color.White, modifier = Modifier.size(20.dp))
+                        }
+                    }
+                    Column(Modifier.weight(1f).padding(start = 12.dp)) {
+                        Text(e.getString("label"), color = if (epUrl == last?.str("ep_url")) Accent else Color.Unspecified)
+                        name?.let { Text(it, color = Muted, fontSize = 12.sp, maxLines = 2, overflow = TextOverflow.Ellipsis) }
+                        info?.optInt("length")?.takeIf { it > 0 }?.let { Text("$it นาที", color = Muted, fontSize = 11.sp) }
                     }
                 }
                 Lib.fraction(epUrl)?.let { f -> LinearProgressIndicator({ f }, Modifier.fillMaxWidth().height(3.dp)) }

@@ -17,7 +17,7 @@
 # ถ้าเลขใหม่กว่าในเครื่องจะอัปเดตให้เอง (ถ้าไม่ได้แก้ไฟล์เอง) → แก้กฎแล้ว "เพิ่มเลข" ทุกครั้งก่อน push
 # ─────────────────────────────────────────────────────────────────────────────
 
-revision = 6
+revision = 7
 
 [[source]]
 id = "waku"
@@ -55,7 +55,7 @@ base = "https://anifume.com"
 enabled = true
 note = "heuristic — markup not verified yet (use Test in Settings)"
 latest_paths = ["/"]
-search_path = "/?s={q}"
+search_path = "/search/{q}"
 title_strip = '\s*(ตอนที่|ซับไทย|พากย์ไทย|ยังไม่จบ|จบแล้ว).*$'
 
 [[source]]
@@ -75,7 +75,7 @@ base = "https://fairyanime.net"
 enabled = true
 note = "heuristic — markup not verified yet"
 latest_paths = ["/"]
-search_path = "/?s={q}"
+search_path = "" # no search on this site: its front-page list is filtered instead
 title_strip = '\s*(ตอนที่|ซับไทย|พากย์ไทย|ยังไม่จบ|จบแล้ว).*$'
 
 [[source]]
