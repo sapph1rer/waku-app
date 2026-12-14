@@ -1,0 +1,42 @@
+package dev.waku.app
+
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import org.json.JSONObject
+
+/** Anime sent between Waku users as waku://anime?s=<source>&u=<page>&t=<title>. 18+ sources are never shared. */
+object Share {
+    private val pattern = Regex("""waku://anime\?\S+""")
+
+    /** A link waiting to be opened. */
+    var pending by mutableStateOf<String?>(null)
+
+    /** Takes the link out of a shared or pasted text, if it has one. */
+    fun offer(text: String?): Boolean {
+        pending = pattern.find(text ?: return false)?.value ?: return false
+        return true
+    }
+
+    fun send(context: Context, source: String, url: String, title: String) {
+        val link = Uri.Builder().scheme("waku").authority("anime")
+            .appendQueryParameter("s", source).appendQueryParameter("u", url).appendQueryParameter("t", title).build()
+        val text = "$title\nเปิดใน Waku: $link\n(ถ้ากดลิงก์ไม่ได้ ให้คัดลอกข้อความนี้ไปวางในช่องค้นหาของ Waku)"
+        context.startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, text), "แชร์"))
+    }
+
+    /** The card a link names; null unless it is a page on one of this app's own (not 18+) sources. */
+    suspend fun card(link: String): JSONObject? {
+        val uri = Uri.parse(link)
+        val source = uri.getQueryParameter("s") ?: return null
+        val url = uri.getQueryParameter("u") ?: return null
+        val known = Core.list("sources").firstOrNull { it.getString("id") == source && !it.getBoolean("adult") } ?: return null
+        val page = Uri.parse(url)
+        // anyone can write a link: never load an address outside the source's own site
+        if (page.scheme != "https" || page.host != Uri.parse(known.getString("base")).host) return null
+        return JSONObject().put("source", source).put("url", url).put("title", uri.getQueryParameter("t") ?: "").put("poster", JSONObject.NULL)
+    }
+}

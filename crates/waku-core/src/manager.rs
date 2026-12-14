@@ -57,6 +57,11 @@ impl SourceManager {
         self.profiles.iter().filter(|p| p.adult && p.enabled).count()
     }
 
+    /// The site address of a source.
+    pub fn base(&self, id: &str) -> Option<&str> {
+        self.profiles.iter().find(|p| p.id == id).map(|p| p.base.as_str())
+    }
+
     /// Is this an 18+ source (whether it is loaded or not)?
     pub fn is_adult(&self, id: &str) -> bool {
         self.profiles.iter().any(|p| p.adult && p.id == id)

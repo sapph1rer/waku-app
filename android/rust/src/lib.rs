@@ -134,7 +134,7 @@ fn dispatch(op: &str, a: &Value) -> Result<Value> {
     Ok(match op {
         "sources" => {
             let m = mgr()?;
-            json!(m.sources().iter().map(|s| json!({"id": s.id(), "name": s.name(), "adult": m.is_adult(s.id())})).collect::<Vec<_>>())
+            json!(m.sources().iter().map(|s| json!({"id": s.id(), "name": s.name(), "adult": m.is_adult(s.id()), "base": m.base(s.id())})).collect::<Vec<_>>())
         }
         "latest" => {
             let m = mgr()?;

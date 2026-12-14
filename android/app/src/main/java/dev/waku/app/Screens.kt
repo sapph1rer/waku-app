@@ -1,5 +1,7 @@
 package dev.waku.app
 
+import androidx.compose.ui.platform.LocalContext
+import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.*
 import androidx.compose.animation.core.tween
@@ -81,6 +83,13 @@ fun WakuApp() {
     val nav = remember { Nav(mutableStateListOf(Route.Tabs)) }
     val state = rememberSaveableStateHolder()
     BackHandler(nav.stack.size > 1) { nav.back() }
+    val context = LocalContext.current
+    LaunchedEffect(Share.pending) {
+        val link = Share.pending ?: return@LaunchedEffect
+        val card = runCatching { Share.card(link) }.getOrNull()
+        if (card != null) nav.open(card) else Toast.makeText(context, "เปิดลิงก์นี้ไม่ได้", Toast.LENGTH_LONG).show()
+        Share.pending = null
+    }
     LaunchedEffect(Unit) {
         runCatching { Lib.refresh() }
         runCatching { Prefs.refresh() }
@@ -230,7 +239,7 @@ private val gap = Arrangement.spacedBy(10.dp)
 private fun SearchField(text: String, onChange: (String) -> Unit, onSearch: () -> Unit, modifier: Modifier = Modifier) {
     val focus = LocalFocusManager.current
     OutlinedTextField(
-        text, onChange, modifier, singleLine = true, placeholder = { Text("ค้นหาอนิเมะ…") },
+        text, { if (!Share.offer(it)) onChange(it) }, modifier, singleLine = true, placeholder = { Text("ค้นหาอนิเมะ…") },
         shape = RoundedCornerShape(24.dp), leadingIcon = { Icon(Icons.Default.Search, null) },
         keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
         keyboardActions = KeyboardActions(onSearch = { focus.clearFocus(); onSearch() }),
@@ -506,6 +515,11 @@ private fun DetailScreen(nav: Nav, card: JSONObject) {
                 Button({ (resume ?: track.firstOrNull())?.let(::play) }, Modifier.weight(1f), enabled = track.isNotEmpty()) {
                     Icon(Icons.Default.PlayArrow, null)
                     Text(if (resume != null) "ดูต่อ ${resume.getString("label")}" else "เริ่มดู", maxLines = 1)
+                }
+                val context = LocalContext.current
+                val sources = load("sources ${Prefs.adult}") { Core.list("sources") }.value?.getOrNull()
+                if (sources?.any { it.getString("id") == source && !it.getBoolean("adult") } == true) {
+                    IconButton({ Share.send(context, source, url, title) }) { Icon(Icons.Default.Share, "แชร์", tint = Accent) }
                 }
                 val saved = Lib.has(url)
                 IconButton({

@@ -1,5 +1,6 @@
 package dev.waku.app
 
+import android.content.Intent
 import android.graphics.Color
 import android.os.Bundle
 import androidx.activity.ComponentActivity
@@ -14,6 +15,16 @@ class MainActivity : ComponentActivity() {
         enableEdgeToEdge(SystemBarStyle.dark(Color.TRANSPARENT), SystemBarStyle.dark(Color.TRANSPARENT))
         WebBrowser.activity = WeakReference(this)
         window.decorView.postDelayed({ trimCaches(applicationContext) }, 5_000)
+        if (savedInstanceState == null) take(intent)
         setContent { WakuTheme { WakuApp() } }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        take(intent)
+    }
+
+    private fun take(intent: Intent) {
+        Share.offer(intent.dataString ?: intent.getStringExtra(Intent.EXTRA_TEXT))
     }
 }

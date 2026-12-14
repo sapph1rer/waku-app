@@ -147,7 +147,10 @@ fn bg_url(el: ElementRef, page: &str) -> Option<String> {
 /// Episode is the Thai dub (พากย์ไทย) and not the subbed one?
 pub fn is_dub(text: &str) -> bool {
     let low = text.to_lowercase();
-    low.contains("พากย์") || low.contains("เสียงไทย") || low.contains("dub") || low.contains("-thai-") || low.contains("/thai-") || low.contains("-th-ep") || {
+    // "dub" as a word only: opaque address tokens contain those letters by chance ("…FQDuboarh…")
+    static WORD: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    let word = WORD.get_or_init(|| Regex::new(r"(?:^|[^a-z])(?:thai-?)?dub(?:bed)?(?:[^a-z]|$)").unwrap());
+    low.contains("พากย์") || low.contains("เสียงไทย") || word.is_match(&low) || low.contains("-thai-") || low.contains("/thai-") || low.contains("-th-ep") || {
         static RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
         // anime-waku: "1th - 3" = season 1, Thai track, episode 3
         RE.get_or_init(|| Regex::new(r"^\s*\d+\s*th\s*-\s*\d").unwrap()).is_match(&low)
@@ -643,7 +646,8 @@ impl WpSource {
             }
             let mut season = None;
             let mut num: Option<f32> = None;
-            let mut dub = is_dub(&link_text) || is_dub(&percent_decode(&url_path(&full)));
+            // a link that says "subbed" is believed over whatever its address looks like
+            let mut dub = is_dub(&link_text) || (!link_text.contains("ซับ") && is_dub(&percent_decode(&url_path(&full))));
             // "S - E" label in the nearest ancestor that holds only this link
             for anc in el.ancestors().take(4) {
                 let Some(a) = ElementRef::wrap(anc) else {
@@ -1447,6 +1451,12 @@ mod tests {
       </ul>
       <a href="https://anime-waku.com/anime/other-show/"><img src="x.jpg" alt="Other"></a>
     </body></html>"#;
+
+    #[test]
+    fn dub_is_a_word_not_letters() {
+        assert!(!is_dub("/40736/69-aWygLssqQW2d_8XlAFQDuboarhdHGZTiR1V18rvI"));
+        assert!(is_dub("/frieren-dub-ep-1") && is_dub("Dubbed") && is_dub("/x-thaidub/") && is_dub("ตอนที่ 1 พากย์ไทย"));
+    }
 
     #[test]
     fn dooplay_series_page() {
