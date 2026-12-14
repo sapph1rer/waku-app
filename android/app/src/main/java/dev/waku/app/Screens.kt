@@ -488,8 +488,12 @@ private fun DetailScreen(nav: Nav, card: JSONObject) {
     // for episodes without their own picture
     val fallback = meta?.str("banner_url") ?: d?.str("poster") ?: card.str("poster")
 
+    // some sites' series pages have no picture (Anifume): the card's, else the metadata's
+    val poster = d?.str("poster") ?: card.str("poster") ?: meta?.str("cover_url")
+
     fun play(ep: JSONObject) {
         val full = d ?: return
+        if (full.str("poster") == null && poster != null) full.put("poster", poster) // History keeps this one
         nav.go(Route.Play(full, track, track.indexOfFirst { it.getString("url") == ep.getString("url") }.coerceAtLeast(0)))
     }
 
@@ -501,7 +505,7 @@ private fun DetailScreen(nav: Nav, card: JSONObject) {
                 Box(Modifier.fillMaxSize().background(Brush.verticalGradient(listOf(Color.Transparent, Bg))))
                 IconButton({ nav.back() }, Modifier.statusBarsPadding()) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "กลับ") }
                 Row(Modifier.align(Alignment.BottomStart).padding(16.dp), verticalAlignment = Alignment.Bottom) {
-                    Poster(d?.str("poster") ?: card.str("poster"), Modifier.width(120.dp).aspectRatio(0.7f).clip(RoundedCornerShape(10.dp)))
+                    Poster(poster, Modifier.width(120.dp).aspectRatio(0.7f).clip(RoundedCornerShape(10.dp)))
                     Column(Modifier.padding(start = 14.dp)) {
                         Text(title, fontSize = 19.sp, fontWeight = FontWeight.Bold, maxLines = 4, overflow = TextOverflow.Ellipsis)
                         val info = listOfNotNull(source, meta?.optInt("year")?.takeIf { it > 0 }?.toString(), meta?.optInt("score")?.takeIf { it > 0 }?.let { "★ %.1f".format(it / 10.0) })
@@ -523,7 +527,7 @@ private fun DetailScreen(nav: Nav, card: JSONObject) {
                 }
                 val saved = Lib.has(url)
                 IconButton({
-                    val entry = JSONObject(card.toString()).put("title", title).put("poster", d?.str("poster") ?: card.str("poster") ?: JSONObject.NULL)
+                    val entry = JSONObject(card.toString()).put("title", title).put("poster", poster ?: JSONObject.NULL)
                     scope.launch { Lib.json = Core.obj("toggleList", "card" to entry) }
                 }) {
                     AnimatedContent(saved, transitionSpec = { (scaleIn() + fadeIn()) togetherWith (scaleOut() + fadeOut()) }, label = "saved") {
