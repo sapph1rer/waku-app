@@ -314,24 +314,20 @@ fun PlayerScreen(nav: Nav, route: Route.Play) {
             Modifier.fillMaxSize(),
         )
         PlayerGestures(
-            onTap = { controls = !controls }, onJump = ::jump, onPause = ::pause,
-            time = { if (status == null) player.currentPosition to player.duration.coerceAtLeast(0) else 0L to 0L },
+            onTap = { controls = !controls }, onSwipe = { controls = false }, onJump = ::jump, onPause = ::pause,
+            time = { if (status == null) Triple(player.currentPosition, player.bufferedPosition, player.duration.coerceAtLeast(0)) else Triple(0L, 0L, 0L) },
             onSeek = { player.seekTo(it); time = time.copy(first = it) },
         )
 
         val bars = controls || status != null || menus > 0
-        AnimatedVisibility(controls && status == null, enter = fadeIn(), exit = fadeOut()) {
-            Box(Modifier.fillMaxSize().background(Color(0x40000000)))
+        AnimatedVisibility(controls && status == null && !scrubbing, enter = fadeIn(), exit = fadeOut()) {
+            Box(Modifier.fillMaxSize().background(Color(0x66000000)))
         }
         AnimatedVisibility(
-            controls && status == null, Modifier.align(Alignment.Center),
-            enter = fadeIn() + scaleIn(initialScale = 0.85f), exit = fadeOut() + scaleOut(targetScale = 0.85f),
+            controls && status == null && !scrubbing, Modifier.align(Alignment.Center),
+            enter = fadeIn() + scaleIn(initialScale = 0.9f), exit = fadeOut() + scaleOut(targetScale = 0.9f),
         ) {
-            CenterButtons(
-                playing, ::jump, { pause(); touched++ },
-                previous = if (index > 0) ({ go(index - 1) }) else null,
-                next = if (index + 1 < route.episodes.size) ({ go(index + 1) }) else null, Modifier,
-            )
+            CenterButtons(playing, buffering, ::jump, { pause(); touched++ }, Modifier)
         }
         if (status == null && buffering && !controls) CircularProgressIndicator(Modifier.align(Alignment.Center), color = Accent)
 
@@ -347,6 +343,7 @@ fun PlayerScreen(nav: Nav, route: Route.Play) {
             bars, Modifier.align(Alignment.TopCenter),
             enter = slideInVertically { -it } + fadeIn(), exit = slideOutVertically { -it } + fadeOut(),
         ) {
+            CompositionLocalProvider(LocalContentColor provides Color.White) {
             Row(Modifier.fillMaxWidth().background(scrim(top = true)).displayCutoutPadding().padding(bottom = 16.dp), verticalAlignment = Alignment.CenterVertically) {
                 IconButton({ nav.back() }) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "กลับ", tint = Color.White) }
                 Column(Modifier.weight(1f)) {
@@ -356,10 +353,9 @@ fun PlayerScreen(nav: Nav, route: Route.Play) {
                 Menu(Icons.Default.Dns, "เซิร์ฟเวอร์", { menus += it }, servers.map { it.getString("server") to { retry(it, null) } })
                 val heights = links.mapNotNull { it.optInt("height").takeIf { h -> h > 0 } }.distinct()
                 if (heights.size > 1) Menu(Icons.Default.HighQuality, "ความชัด", { menus += it }, heights.map { h -> "${h}p" to { retry(server, h) } })
-                if (status != null) {
-                    IconButton({ go(index - 1) }, enabled = index > 0) { Icon(Icons.Default.SkipPrevious, "ตอนก่อนหน้า") }
-                    IconButton({ go(index + 1) }, enabled = index + 1 < route.episodes.size) { Icon(Icons.Default.SkipNext, "ตอนถัดไป") }
-                }
+                IconButton({ go(index - 1) }, enabled = index > 0) { Icon(Icons.Default.SkipPrevious, "ตอนก่อนหน้า") }
+                IconButton({ go(index + 1) }, enabled = index + 1 < route.episodes.size) { Icon(Icons.Default.SkipNext, "ตอนถัดไป") }
+            }
             }
         }
         AnimatedVisibility(

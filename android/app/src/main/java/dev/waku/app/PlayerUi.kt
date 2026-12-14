@@ -9,8 +9,8 @@ import androidx.compose.animation.core.*
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
-import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -25,16 +25,26 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.Shadow
+import androidx.compose.ui.graphics.drawscope.clipPath
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInParent
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlin.math.abs
+import kotlin.math.sqrt
 import kotlin.math.roundToInt
 
 fun clock(ms: Long): String {
@@ -42,19 +52,26 @@ fun clock(ms: Long): String {
     return if (s >= 3600) "%d:%02d:%02d".format(s / 3600, s / 60 % 60, s % 60) else "%02d:%02d".format(s / 60, s % 60)
 }
 
-/** Seconds jumped by double taps on one side; more taps while it shows add up. */
-data class Jump(val seconds: Int, val tap: Int)
+/** Seconds jumped by double taps on one side; more taps while it shows add up. [at] is where the finger landed. */
+data class Jump(val seconds: Int, val tap: Int, val at: Offset = Offset.Zero)
 
 private data class Level(val brightness: Boolean, val value: Float)
 
+/** The top of the system's brightness setting; many phones use more than 255 steps. */
+private fun brightnessMax(context: Context): Int {
+    val id = context.resources.getIdentifier("config_screenBrightnessSettingMaximum", "integer", "android")
+    return if (id != 0) context.resources.getInteger(id).coerceAtLeast(1) else 255
+}
+
 /**
- * The touch layer over the video: tap for the controls, double tap a side to jump 10 s (the middle pauses),
- * swipe up / down on the left for brightness and on the right for volume.
+ * The touch layer over the video: tap for the controls, double tap a side to jump 10 s (every further tap adds
+ * 10 more, the middle pauses), swipe sideways to seek, up / down for brightness (left) and volume (right).
  */
 @Composable
-fun PlayerGestures(onTap: () -> Unit, onJump: (Int) -> Unit, onPause: () -> Unit, time: () -> Pair<Long, Long>, onSeek: (Long) -> Unit) {
+fun PlayerGestures(onTap: () -> Unit, onSwipe: () -> Unit, onJump: (Int) -> Unit, onPause: () -> Unit, time: () -> Triple<Long, Long, Long>, onSeek: (Long) -> Unit) {
     val activity = LocalContext.current as Activity
     val audio = remember { activity.getSystemService(Context.AUDIO_SERVICE) as AudioManager }
+    val scope = rememberCoroutineScope()
     var jump by remember { mutableStateOf<Jump?>(null) }
     var level by remember { mutableStateOf<Level?>(null) }
     var touching by remember { mutableStateOf(false) }
@@ -62,74 +79,100 @@ fun PlayerGestures(onTap: () -> Unit, onJump: (Int) -> Unit, onPause: () -> Unit
     val now by rememberUpdatedState(time)
     val go by rememberUpdatedState(onSeek)
     val tap by rememberUpdatedState(onTap)
+    val swipe by rememberUpdatedState(onSwipe)
     val seek by rememberUpdatedState(onJump)
     val pause by rememberUpdatedState(onPause)
 
-    fun add(side: Int) {
+    fun add(side: Int, at: Offset) {
         val before = jump?.takeIf { it.seconds > 0 == side > 0 }
-        jump = Jump((before?.seconds ?: 0) + side * 10, (before?.tap ?: 0) + 1)
+        jump = Jump((before?.seconds ?: 0) + side * 10, (before?.tap ?: 0) + 1, at)
+        swipe()
         seek(side * 10)
     }
     // the screen's own brightness comes back when the player closes
     DisposableEffect(Unit) {
         onDispose { activity.window.attributes = activity.window.attributes.apply { screenBrightness = -1f } }
     }
-    LaunchedEffect(jump) { if (jump != null) { delay(700); jump = null } }
+    LaunchedEffect(jump) { if (jump != null) { delay(800); jump = null } }
     LaunchedEffect(level, touching) { if (!touching) { delay(600); level = null } }
 
     Box(
         Modifier.fillMaxSize()
+            // taps are told apart here: the built-in double tap only counts every second tap of a quick series
             .pointerInput(Unit) {
-                fun side(x: Float) = if (x < size.width * 0.4f) -1 else if (x > size.width * 0.6f) 1 else 0
-                detectTapGestures(
-                    onDoubleTap = { val s = side(it.x); if (s == 0) pause() else add(s) },
-                    onTap = {
-                        val s = side(it.x)
-                        val j = jump
-                        if (j != null && s != 0 && (s > 0) == (j.seconds > 0)) add(s) else tap()
-                    },
-                )
+                var pending: Job? = null
+                var lastSide = 0
+                detectTapGestures(onTap = {
+                    val side = if (it.x < size.width * 0.4f) -1 else if (it.x > size.width * 0.6f) 1 else 0
+                    val running = jump
+                    if (side != 0 && running != null && (running.seconds > 0) == (side > 0)) {
+                        add(side, it)
+                    } else if (pending?.isActive == true && side == lastSide) {
+                        pending?.cancel()
+                        if (side == 0) pause() else add(side, it)
+                    } else {
+                        pending?.cancel()
+                        lastSide = side
+                        pending = scope.launch { delay(260); tap() }
+                    }
+                })
             }
+            // one detector for both directions: the first movement decides which, so they never fight
             .pointerInput(Unit) {
+                var axis = 0 // 1 sideways, 2 up/down, -1 ignored
+                var start = Offset.Zero
+                var moved = Offset.Zero
                 var from = 0L
                 var length = 0L
-                var moved = 0f
-                detectHorizontalDragGestures(
-                    onDragStart = { now().let { (p, d) -> from = p; length = d }; moved = 0f },
-                    onDragEnd = { scrub?.let { go(it.first) }; scrub = null },
-                    onDragCancel = { scrub = null },
-                ) { change, dx ->
-                    if (length <= 0) return@detectHorizontalDragGestures
-                    change.consume()
-                    moved += dx
-                    // the whole width is two minutes: fine enough to find a scene, the bar below covers long jumps
-                    scrub = (from + (moved / size.width * 120_000).toLong()).coerceIn(0, length) to from
-                }
-            }
-            .pointerInput(Unit) {
                 var brightness = false
                 var value = 0f
-                var active = false
-                detectVerticalDragGestures(
-                    onDragStart = {
-                        // the very top and bottom belong to the system's own swipes
-                        active = it.y > size.height * 0.08f && it.y < size.height * 0.92f
-                        brightness = it.x < size.width / 2
-                        value = if (brightness) {
-                            activity.window.attributes.screenBrightness.takeIf { b -> b >= 0 }
-                                ?: (System.getInt(activity.contentResolver, System.SCREEN_BRIGHTNESS, 128) / 255f).coerceIn(0f, 1f)
-                        } else audio.getStreamVolume(AudioManager.STREAM_MUSIC) / audio.getStreamMaxVolume(AudioManager.STREAM_MUSIC).toFloat()
-                    },
-                    onDragEnd = { touching = false },
-                    onDragCancel = { touching = false },
-                ) { change, dy ->
-                    if (!active) return@detectVerticalDragGestures
+                var step = -1
+                fun end(apply: Boolean) {
+                    if (apply) scrub?.let { go(it.first) }
+                    scrub = null
+                    touching = false
+                }
+                detectDragGestures(
+                    onDragStart = { start = it; moved = Offset.Zero; axis = 0 },
+                    onDragEnd = { end(true) },
+                    onDragCancel = { end(false) },
+                ) { change, amount ->
                     change.consume()
-                    touching = true
-                    value = (value - dy / (size.height * 0.75f)).coerceIn(0f, 1f)
-                    if (brightness) activity.window.attributes = activity.window.attributes.apply { screenBrightness = value.coerceAtLeast(0.01f) }
-                    else audio.setStreamVolume(AudioManager.STREAM_MUSIC, (value * audio.getStreamMaxVolume(AudioManager.STREAM_MUSIC)).roundToInt(), 0)
-                    level = Level(brightness, value)
+                    moved += amount
+                    // the first event can carry no movement at all: wait for enough of it to tell the direction
+                    if (axis == 0 && moved.getDistance() < 8.dp.toPx()) return@detectDragGestures
+                    if (axis == 0) {
+                        // the very top and bottom belong to the system's own swipes
+                        axis = if (start.y < size.height * 0.08f || start.y > size.height * 0.92f) -1
+                        else if (abs(moved.x) > abs(moved.y)) 1 else 2
+                        if (axis == 1) now().let { (p, _, d) -> from = p; length = d }
+                        if (axis == 2) {
+                            brightness = start.x < size.width / 2
+                            step = -1
+                            value = if (brightness) {
+                                // the bar follows what the eye sees: half way up is a quarter of the light
+                                sqrt(
+                                    activity.window.attributes.screenBrightness.takeIf { b -> b >= 0 }
+                                        ?: (System.getInt(activity.contentResolver, System.SCREEN_BRIGHTNESS, 128) / brightnessMax(activity).toFloat()).coerceIn(0f, 1f),
+                                )
+                            } else audio.getStreamVolume(AudioManager.STREAM_MUSIC) / audio.getStreamMaxVolume(AudioManager.STREAM_MUSIC).toFloat()
+                        }
+                        if (axis > 0) swipe()
+                    }
+                    if (axis == 1 && length > 0) {
+                        // the whole width is two minutes: fine enough to find a scene, the bar below covers long jumps
+                        scrub = (from + (moved.x / size.width * 120_000).toLong()).coerceIn(0, length) to from
+                    } else if (axis == 2) {
+                        touching = true
+                        value = (value - amount.y / (size.height * 0.6f)).coerceIn(0f, 1f)
+                        val next = if (brightness) (value * 100).roundToInt() else (value * audio.getStreamMaxVolume(AudioManager.STREAM_MUSIC)).roundToInt()
+                        if (next != step) { // only real changes: setting these on every move stutters
+                            step = next
+                            if (brightness) activity.window.attributes = activity.window.attributes.apply { screenBrightness = (value * value).coerceAtLeast(0.01f) }
+                            else audio.setStreamVolume(AudioManager.STREAM_MUSIC, next, 0)
+                        }
+                        level = Level(brightness, value)
+                    }
                 }
             },
     ) {
@@ -138,104 +181,105 @@ fun PlayerGestures(onTap: () -> Unit, onJump: (Int) -> Unit, onPause: () -> Unit
         val forward = shownJump.seconds > 0
         AnimatedVisibility(
             jump != null, Modifier.align(if (forward) Alignment.CenterEnd else Alignment.CenterStart).fillMaxHeight().fillMaxWidth(0.4f),
-            enter = fadeIn(tween(100)), exit = fadeOut(tween(350)),
+            enter = fadeIn(tween(80)), exit = fadeOut(tween(300)),
         ) { JumpFlash(shownJump) }
 
+        // seeking: the time at the top and a thin line at the bottom, the picture stays clear
         var shownScrub by remember { mutableStateOf(0L to 0L) }
         scrub?.let { shownScrub = it }
-        AnimatedVisibility(scrub != null, Modifier.align(Alignment.Center), enter = fadeIn() + scaleIn(initialScale = 0.8f), exit = fadeOut()) {
+        AnimatedVisibility(scrub != null, Modifier.fillMaxSize(), enter = fadeIn(tween(100)), exit = fadeOut()) {
             val (to, from) = shownScrub
             val delta = (to - from) / 1000
-            Column(
-                Modifier.clip(RoundedCornerShape(16.dp)).background(Color(0xC0000000)).padding(horizontal = 24.dp, vertical = 12.dp),
-                horizontalAlignment = Alignment.CenterHorizontally,
-            ) {
-                Text(clock(to), color = Color.White, fontSize = 26.sp)
-                Text("${if (delta >= 0) "+" else "−"}${kotlin.math.abs(delta)} วินาที", color = Accent, fontSize = 14.sp)
+            val length = now().third.coerceAtLeast(1)
+            Box(Modifier.fillMaxSize()) {
+                Column(Modifier.align(Alignment.TopCenter).padding(top = 28.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                    val shadow = TextStyle(shadow = Shadow(Color.Black, blurRadius = 12f))
+                    Text(clock(to), color = Color.White, fontSize = 30.sp, style = shadow)
+                    Text("${if (delta >= 0) "+" else "−"}${clock(abs(delta) * 1000)}", color = Accent, fontSize = 16.sp, style = shadow)
+                }
+                Canvas(Modifier.align(Alignment.BottomCenter).fillMaxWidth().padding(horizontal = 48.dp, vertical = 24.dp).height(4.dp)) {
+                    val round = CornerRadius(size.height / 2)
+                    drawRoundRect(Color(0x55FFFFFF), size = size, cornerRadius = round)
+                    drawRoundRect(Accent, size = Size(size.width * to / length, size.height), cornerRadius = round)
+                    drawCircle(Accent, size.height * 2, Offset(size.width * to / length, size.height / 2))
+                }
             }
         }
 
         var shownLevel by remember { mutableStateOf(Level(true, 0f)) }
         level?.let { shownLevel = it }
         AnimatedVisibility(
-            level != null, Modifier.align(if (shownLevel.brightness) Alignment.CenterStart else Alignment.CenterEnd).padding(horizontal = 56.dp),
-            enter = fadeIn() + scaleIn(initialScale = 0.8f), exit = fadeOut() + scaleOut(targetScale = 0.8f),
+            level != null, Modifier.align(if (shownLevel.brightness) Alignment.CenterStart else Alignment.CenterEnd).padding(horizontal = 48.dp),
+            enter = fadeIn(tween(80)), exit = fadeOut(tween(250)),
         ) { LevelBar(shownLevel) }
     }
 }
 
-/** Half a circle from the edge, a ripple per tap, three arrows running in the direction of the jump. */
+/** A curved side panel, a ripple from the finger, and the seconds added up so far. */
 @Composable
 private fun JumpFlash(jump: Jump) {
     val forward = jump.seconds > 0
     val ripple = remember { Animatable(0f) }
+    val kick = remember { Animatable(0f) }
     LaunchedEffect(jump.tap) {
-        ripple.snapTo(0f)
-        ripple.animateTo(1f, tween(550, easing = LinearOutSlowInEasing))
+        launch { ripple.snapTo(0f); ripple.animateTo(1f, tween(500, easing = LinearOutSlowInEasing)) }
+        kick.snapTo(1f)
+        kick.animateTo(0f, spring(Spring.DampingRatioMediumBouncy, Spring.StiffnessMediumLow))
     }
-    val run by rememberInfiniteTransition(label = "arrows").animateFloat(0f, 3f, infiniteRepeatable(tween(600, easing = LinearEasing)), label = "arrow")
-    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-        Canvas(Modifier.fillMaxSize().graphicsLayer { clip = true }) {
-            val edge = Offset(if (forward) size.width * 1.35f else -size.width * 0.35f, size.height / 2)
-            drawCircle(Color.White.copy(alpha = 0.16f), size.width * 1.25f, edge)
-            drawCircle(Color.White.copy(alpha = 0.22f * (1f - ripple.value)), size.width * 1.25f * ripple.value, edge)
-        }
-        Column(horizontalAlignment = Alignment.CenterHorizontally) {
-            Row(Modifier.graphicsLayer { scaleX = if (forward) 1f else -1f }, horizontalArrangement = Arrangement.spacedBy((-10).dp)) {
-                repeat(3) { i ->
-                    Icon(Icons.Default.PlayArrow, null, tint = Color.White.copy(alpha = if (run.toInt() == i) 1f else 0.35f), modifier = Modifier.size(32.dp))
-                }
+    var left by remember { mutableFloatStateOf(0f) } // this panel's place on the screen, for the ripple
+    Box(Modifier.fillMaxSize().onGloballyPositioned { left = it.positionInParent().x }, contentAlignment = Alignment.Center) {
+        Canvas(Modifier.fillMaxSize()) {
+            val curve = Path().apply {
+                addOval(Rect(center = Offset(if (forward) size.width * 1.3f else -size.width * 0.3f, size.height / 2), radius = size.width * 1.3f))
             }
-            AnimatedContent(
-                jump.seconds,
-                transitionSpec = { (slideInVertically { it / 2 } + fadeIn()) togetherWith (slideOutVertically { -it / 2 } + fadeOut()) },
-                label = "seconds",
-            ) { Text("${if (it > 0) "+" else "−"}${kotlin.math.abs(it)} วินาที", color = Color.White, fontSize = 15.sp) }
+            clipPath(curve) {
+                drawRect(Color.White.copy(alpha = 0.10f))
+                val finger = Offset(jump.at.x - left, jump.at.y)
+                drawCircle(Color.White.copy(alpha = 0.22f * (1f - ripple.value)), size.width * 1.1f * ripple.value, finger)
+            }
+        }
+        val way = if (forward) 1f else -1f
+        Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Icon(
+                if (forward) Icons.Default.Forward10 else Icons.Default.Replay10, null, tint = Color.White,
+                modifier = Modifier.size(44.dp).graphicsLayer { rotationZ = way * 50f * kick.value },
+            )
+            Text(
+                "${if (forward) "+" else "−"}${abs(jump.seconds)} วินาที", color = Color.White, fontSize = 16.sp,
+                style = TextStyle(shadow = Shadow(Color.Black, blurRadius = 10f)),
+                modifier = Modifier.graphicsLayer { translationX = way * 18.dp.toPx() * kick.value },
+            )
         }
     }
 }
 
 @Composable
 private fun LevelBar(level: Level) {
-    val fill by animateFloatAsState(level.value, tween(90), label = "level")
     val icon = if (level.brightness) {
         if (level.value < 0.4f) Icons.Default.BrightnessLow else Icons.Default.BrightnessHigh
     } else if (level.value <= 0f) Icons.AutoMirrored.Filled.VolumeOff else Icons.AutoMirrored.Filled.VolumeUp
-    Column(
-        Modifier.clip(RoundedCornerShape(24.dp)).background(Color(0xB0000000)).padding(horizontal = 14.dp, vertical = 14.dp),
-        horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(10.dp),
-    ) {
-        Text("${(level.value * 100).roundToInt()}", color = Color.White, fontSize = 13.sp)
-        Box(Modifier.width(6.dp).height(130.dp).clip(CircleShape).background(Color(0x44FFFFFF)), contentAlignment = Alignment.BottomCenter) {
-            Box(Modifier.fillMaxWidth().fillMaxHeight(fill).background(Accent))
-        }
+    Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(10.dp)) {
         Icon(icon, null, tint = Color.White)
+        // no easing: the bar has to stay under the finger
+        Box(Modifier.width(8.dp).height(160.dp).clip(CircleShape).background(Color(0x66000000)), contentAlignment = Alignment.BottomCenter) {
+            Box(Modifier.fillMaxWidth().fillMaxHeight(level.value).background(Color.White))
+        }
+        Text("${(level.value * 100).roundToInt()}", color = Color.White, fontSize = 13.sp, style = TextStyle(shadow = Shadow(Color.Black, blurRadius = 10f)))
     }
 }
 
-/** Play / pause and the jumps, in the middle of the screen. */
+/** Back 10, play / pause and forward 10: bare icons, so that the picture stays visible. */
 @Composable
-fun CenterButtons(playing: Boolean, onJump: (Int) -> Unit, onPause: () -> Unit, previous: (() -> Unit)?, next: (() -> Unit)?, modifier: Modifier) {
-    Row(modifier, verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(28.dp)) {
-        Round(Icons.Default.SkipPrevious, "ตอนก่อนหน้า", 44, previous)
+fun CenterButtons(playing: Boolean, buffering: Boolean, onJump: (Int) -> Unit, onPause: () -> Unit, modifier: Modifier) {
+    Row(modifier, verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(64.dp)) {
         JumpButton(-1) { onJump(-10) }
-        Box(
-            Modifier.size(72.dp).bounceClick(onPause).clip(CircleShape).background(Accent),
-            contentAlignment = Alignment.Center,
-        ) {
-            AnimatedContent(playing, transitionSpec = { (scaleIn(initialScale = 0.3f) + fadeIn()) togetherWith (scaleOut(targetScale = 0.3f) + fadeOut()) }, label = "play") {
-                Icon(if (it) Icons.Default.Pause else Icons.Default.PlayArrow, if (it) "หยุด" else "เล่น", tint = Color.White, modifier = Modifier.size(40.dp))
+        Box(Modifier.size(72.dp).bounceClick(onPause), contentAlignment = Alignment.Center) {
+            if (buffering) CircularProgressIndicator(Modifier.size(48.dp), color = Color.White, strokeWidth = 3.dp)
+            else AnimatedContent(playing, transitionSpec = { (scaleIn(initialScale = 0.5f) + fadeIn()) togetherWith (scaleOut(targetScale = 0.5f) + fadeOut()) }, label = "play") {
+                Icon(if (it) Icons.Default.Pause else Icons.Default.PlayArrow, if (it) "หยุด" else "เล่น", tint = Color.White, modifier = Modifier.size(60.dp))
             }
         }
         JumpButton(1) { onJump(10) }
-        Round(Icons.Default.SkipNext, "ตอนถัดไป", 44, next)
-    }
-}
-
-@Composable
-private fun Round(icon: ImageVector, label: String, size: Int, onClick: (() -> Unit)?) {
-    IconButton({ onClick?.invoke() }, Modifier.size(size.dp).background(Color(0x55000000), CircleShape), enabled = onClick != null) {
-        Icon(icon, label, tint = if (onClick != null) Color.White else Color(0x55FFFFFF))
     }
 }
 
@@ -244,10 +288,10 @@ private fun Round(icon: ImageVector, label: String, size: Int, onClick: (() -> U
 private fun JumpButton(direction: Int, onClick: () -> Unit) {
     var turns by remember { mutableIntStateOf(0) }
     val angle by animateFloatAsState(turns * 360f * direction, tween(450, easing = FastOutSlowInEasing), label = "turn")
-    IconButton({ turns++; onClick() }, Modifier.size(52.dp).background(Color(0x55000000), CircleShape)) {
+    IconButton({ turns++; onClick() }, Modifier.size(56.dp)) {
         Icon(
             if (direction > 0) Icons.Default.Forward10 else Icons.Default.Replay10, if (direction > 0) "ข้าม 10 วินาที" else "ย้อน 10 วินาที",
-            tint = Color.White, modifier = Modifier.size(32.dp).graphicsLayer { rotationZ = angle },
+            tint = Color.White, modifier = Modifier.size(40.dp).graphicsLayer { rotationZ = angle },
         )
     }
 }
