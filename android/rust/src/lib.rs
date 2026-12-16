@@ -172,6 +172,31 @@ fn dispatch(op: &str, a: &Value) -> Result<Value> {
             let items: Vec<Value> = groups.into_iter().map(|(c, also)| { let mut v = json!(c); v["also"] = json!(also); v }).collect();
             json!({"items": items, "good": good})
         }
+        // this show on the other sites (18+ ones only for an 18+ show), one card each
+        "sameShow" => {
+            let m = mgr()?;
+            let (source, title) = (str_of(a, "source"), str_of(a, "title"));
+            let adult = m.is_adult(&source);
+            // some sites find nothing for a title with its Thai name attached: then the Latin part alone
+            let latin = title.chars().take_while(char::is_ascii).collect::<String>().trim().to_string();
+            let found: Vec<AnimeCard> = std::thread::scope(|scope| {
+                let jobs: Vec<_> = m
+                    .sources()
+                    .iter()
+                    .map(|s| s.id().to_string())
+                    .filter(|id| *id != source && m.is_adult(id) == adult)
+                    .map(|id| {
+                        let (m, title, latin) = (&m, &title, &latin);
+                        scope.spawn(move || {
+                            let find = |q: &str| m.search(&id, q).ok()?.into_iter().find(|c| waku_core::text::same_show(title, &c.title));
+                            find(title).or_else(|| if latin.len() >= 4 && latin != title { find(latin) } else { None })
+                        })
+                    })
+                    .collect();
+                jobs.into_iter().filter_map(|j| j.join().ok().flatten()).collect()
+            });
+            json!(screened(&m, found))
+        }
         // another spelling to try (romaji), for Thai / mistyped / English titles
         "suggest" => {
             let found = anilist::search(mgr()?.http(), &str_of(a, "q"))?;

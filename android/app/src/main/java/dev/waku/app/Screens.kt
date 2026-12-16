@@ -448,9 +448,18 @@ private fun Browse(nav: Nav) {
 @Composable
 private fun MyList(nav: Nav) {
     if (Lib.myList.isEmpty()) return Message("ยังไม่มีเรื่องในรายการ\nกดปุ่มบุ๊กมาร์กในหน้าเรื่องเพื่อเพิ่ม")
-    LazyVerticalGrid(grid, contentPadding = gridPad, horizontalArrangement = gap, verticalArrangement = gap) {
-        items(Lib.myList, key = { it.getString("url") }) { c ->
-            PosterCard(c.getString("title"), c.str("poster"), Modifier.animateItem(), c.str("source")) { nav.open(c) }
+    val context = LocalContext.current
+    var filter by rememberSaveable { mutableStateOf("") }
+    val shown = Lib.myList.filter { filter == "" || ListStatus.get(context, it.getString("url")) == filter }
+    Column {
+        LazyRow(contentPadding = PaddingValues(horizontal = 16.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            items(listOf("" to "ทั้งหมด") + ListStatus.all) { (v, name) -> FilterChip(filter == v, { filter = v }, { Text(name) }) }
+        }
+        if (shown.isEmpty()) Message("ยังไม่มีเรื่องในสถานะนี้")
+        LazyVerticalGrid(grid, contentPadding = gridPad, horizontalArrangement = gap, verticalArrangement = gap) {
+            items(shown, key = { it.getString("url") }) { c ->
+                PosterCard(c.getString("title"), c.str("poster"), Modifier.animateItem(), c.str("source")) { nav.open(c) }
+            }
         }
     }
 }
@@ -512,6 +521,41 @@ private fun OnAir(nav: Nav) {
     }
 }
 
+/** The same show on the other sites, looked for when the menu is first opened. */
+@Composable
+private fun SourcePicker(source: String, title: String, onPick: (JSONObject) -> Unit) {
+    var open by remember { mutableStateOf(false) }
+    var found by remember { mutableStateOf<Result<List<JSONObject>>?>(null) }
+    val scope = rememberCoroutineScope()
+    Box {
+        AssistChip(
+            {
+                open = true
+                if (found?.isSuccess != true) {
+                    found = null
+                    scope.launch { found = runCatching { Core.list("sameShow", "source" to source, "title" to title) } }
+                }
+            },
+            { Text("ดูจาก: $source") }, trailingIcon = { Icon(Icons.Default.ArrowDropDown, null) },
+        )
+        DropdownMenu(open, { open = false }) {
+            val list = found?.getOrNull()
+            when {
+                found == null -> DropdownMenuItem({ Text("กำลังหาในแหล่งอื่น…") }, {}, enabled = false)
+                list.isNullOrEmpty() -> DropdownMenuItem({ Text("ไม่พบในแหล่งอื่น") }, {}, enabled = false)
+                else -> list.forEach { c ->
+                    DropdownMenuItem({
+                        Column {
+                            Text(c.getString("source"))
+                            Text(c.getString("title"), color = Muted, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.widthIn(max = 240.dp))
+                        }
+                    }, { open = false; onPick(c) })
+                }
+            }
+        }
+    }
+}
+
 @Composable
 private fun DetailScreen(nav: Nav, card: JSONObject) {
     val context = LocalContext.current
@@ -525,7 +569,7 @@ private fun DetailScreen(nav: Nav, card: JSONObject) {
     val meta = if (d == null) null else load("meta $url") { Core.obj("meta", "title" to title, "url" to url, "eps" to episodes.size) }.value?.getOrNull()?.takeIf { it.optBoolean("matched") }
     LaunchedEffect(episodes) { if (episodes.isNotEmpty()) NewEps.seen(context, url, NewEps.latest(episodes)) }
     val last = Lib.history.firstOrNull { it.getJSONObject("card").getString("url") == url }
-    var dub by rememberSaveable { mutableStateOf(last?.optBoolean("dub") ?: false) }
+    var dub by rememberSaveable { mutableStateOf(last?.optBoolean("dub") ?: TrackPref.dub(context)) }
     var season by rememberSaveable { mutableIntStateOf(-1) }
     var expanded by rememberSaveable { mutableStateOf(false) }
     val hasBoth = episodes.any { it.optBoolean("dub") } && episodes.any { !it.optBoolean("dub") }
@@ -587,6 +631,12 @@ private fun DetailScreen(nav: Nav, card: JSONObject) {
                 }
             }
         }
+        item {
+            Row(Modifier.padding(horizontal = 16.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                SourcePicker(source, title) { nav.stack[nav.stack.lastIndex] = Route.Detail(it) }
+                if (Lib.has(url)) Chip("สถานะ", ListStatus.get(context, url), ListStatus.all) { ListStatus.set(context, url, it) }
+            }
+        }
         val synopsis = d?.str("synopsis") ?: meta?.str("description")
         if (synopsis != null) item {
             Text(
@@ -600,8 +650,8 @@ private fun DetailScreen(nav: Nav, card: JSONObject) {
         }
         if (hasBoth) item {
             Row(Modifier.padding(horizontal = 16.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                FilterChip(!dub, { dub = false }, { Text("ซับไทย") })
-                FilterChip(dub, { dub = true }, { Text("พากย์ไทย") })
+                FilterChip(!dub, { dub = false; TrackPref.set(context, false) }, { Text("ซับไทย") })
+                FilterChip(dub, { dub = true; TrackPref.set(context, true) }, { Text("พากย์ไทย") })
             }
         }
         if (seasons.size > 1) item {

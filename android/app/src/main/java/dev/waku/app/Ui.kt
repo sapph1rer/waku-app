@@ -110,6 +110,28 @@ object SearchHistory {
     fun clear(c: Context) = prefs(c).edit().remove("search_history").apply()
 }
 
+/** The sub / dub track picked last, for shows never watched before. */
+object TrackPref {
+    private fun prefs(c: Context) = c.getSharedPreferences("waku", Context.MODE_PRIVATE)
+    fun dub(c: Context) = prefs(c).getBoolean("dub", false)
+    fun set(c: Context, dub: Boolean) = prefs(c).edit().putBoolean("dub", dub).apply()
+}
+
+/** Where a My List show stands; until one is picked it follows History. */
+object ListStatus {
+    val all = listOf("watching" to "กำลังดู", "plan" to "อยากดู", "done" to "ดูจบ", "hold" to "พักไว้")
+    private var changes by mutableIntStateOf(0) // recomposes whoever read a status
+    private fun prefs(c: Context) = c.getSharedPreferences("waku", Context.MODE_PRIVATE)
+    fun get(c: Context, url: String): String {
+        changes
+        return prefs(c).getString("status_$url", null) ?: if (Lib.history.any { it.getJSONObject("card").getString("url") == url }) "watching" else "plan"
+    }
+    fun set(c: Context, url: String, status: String) {
+        prefs(c).edit().putString("status_$url", status).apply()
+        changes++
+    }
+}
+
 /** A raw error turned into what happened and what to do; anything not recognised is left as it is. */
 fun friendly(raw: String): String {
     val t = raw.lowercase()
