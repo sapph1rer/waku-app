@@ -1,6 +1,9 @@
 package dev.waku.app
 
+import android.Manifest
 import android.content.Intent
+import android.os.Build
+import androidx.activity.result.contract.ActivityResultContracts
 import android.graphics.Color
 import android.os.Bundle
 import androidx.activity.ComponentActivity
@@ -16,6 +19,9 @@ class MainActivity : ComponentActivity() {
         WebBrowser.activity = WeakReference(this)
         window.decorView.postDelayed({ trimCaches(applicationContext) }, 5_000)
         if (savedInstanceState == null) take(intent)
+        // Android 13+ asks once; the check itself runs in the background every few hours
+        if (Build.VERSION.SDK_INT >= 33) registerForActivityResult(ActivityResultContracts.RequestPermission()) {}.launch(Manifest.permission.POST_NOTIFICATIONS)
+        NewEps.schedule(applicationContext)
         setContent { WakuTheme { WakuApp() } }
     }
 

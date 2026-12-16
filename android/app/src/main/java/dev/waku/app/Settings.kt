@@ -92,6 +92,10 @@ fun SettingsScreen(nav: Nav) {
 
             Head("แหล่ง")
             Toggle("แหล่ง 18+", "เนื้อหาสำหรับผู้ใหญ่ อายุ 18 ปีขึ้นไปเท่านั้น", Prefs.adult) { if (it) confirm = true else setAdult(false) }
+            Head("แจ้งเตือน")
+            var notify by remember { mutableStateOf(NewEps.enabled(context)) }
+            Toggle("แจ้งเตือนตอนใหม่", "เช็กเรื่องใน My List ทุก 6 ชั่วโมง", notify) { notify = it; NewEps.enable(context, it) }
+
             Head("ตรวจสอบ")
             Text("ลองเปิดวิดีโอจากทุกแหล่งโดยไม่แสดงภาพ ใช้เวลาหลายนาที", color = Muted, fontSize = 12.sp, modifier = Modifier.padding(bottom = 8.dp))
             OutlinedButton({

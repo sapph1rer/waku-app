@@ -1,5 +1,6 @@
 package dev.waku.app
 
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.ui.platform.LocalContext
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
@@ -161,6 +162,8 @@ private fun Tabs(nav: Nav) {
 
 @Composable
 private fun Home(nav: Nav) {
+    val context = LocalContext.current
+    LaunchedEffect(Lib.myList.size) { runCatching { NewEps.scan(context, false) } }
     val sources = load("sources ${Prefs.adult}") { Core.list("sources") }
     val list = sources.value?.getOrNull()
     if (list == null) {
@@ -169,6 +172,13 @@ private fun Home(nav: Nav) {
     }
     LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 16.dp)) {
         list.firstOrNull()?.let { s -> item("hero") { Hero(nav, s.getString("id")) } }
+        if (NewEps.fresh.isNotEmpty()) item("fresh") {
+            Section("ตอนใหม่ล่าสุด") {
+                items(NewEps.fresh, key = { it.first.getString("url") }) { (card, ep) ->
+                    PosterCard(card.getString("title"), card.str("poster"), Modifier.width(112.dp).animateItem(), "ตอน $ep ใหม่") { nav.open(card) }
+                }
+            }
+        }
         if (Lib.history.isNotEmpty()) item("continue") {
             Section("ดูต่อ") {
                 items(Lib.history.take(15), key = { it.getJSONObject("card").getString("url") }) { h ->
@@ -496,6 +506,7 @@ private fun OnAir(nav: Nav) {
 
 @Composable
 private fun DetailScreen(nav: Nav, card: JSONObject) {
+    val context = LocalContext.current
     val source = card.getString("source")
     val url = card.getString("url")
     val scope = rememberCoroutineScope()
@@ -504,6 +515,7 @@ private fun DetailScreen(nav: Nav, card: JSONObject) {
     val episodes = remember(d) { d?.getJSONArray("episodes").objects() }
     val title = d?.str("title") ?: card.getString("title")
     val meta = if (d == null) null else load("meta $url") { Core.obj("meta", "title" to title, "url" to url, "eps" to episodes.size) }.value?.getOrNull()?.takeIf { it.optBoolean("matched") }
+    LaunchedEffect(episodes) { if (episodes.isNotEmpty()) NewEps.seen(context, url, NewEps.latest(episodes)) }
     val last = Lib.history.firstOrNull { it.getJSONObject("card").getString("url") == url }
     var dub by rememberSaveable { mutableStateOf(last?.optBoolean("dub") ?: false) }
     var season by rememberSaveable { mutableIntStateOf(-1) }
@@ -528,7 +540,8 @@ private fun DetailScreen(nav: Nav, card: JSONObject) {
     }
 
     Box(Modifier.fillMaxSize()) {
-    LazyColumn(Modifier.fillMaxSize().navigationBarsPadding(), contentPadding = PaddingValues(bottom = 24.dp)) {
+    val list = rememberLazyListState()
+    LazyColumn(Modifier.fillMaxSize().navigationBarsPadding(), state = list, contentPadding = PaddingValues(bottom = 24.dp)) {
         item {
             Box(Modifier.fillMaxWidth().height(300.dp)) {
                 Poster(meta?.str("banner_url") ?: meta?.str("cover_url") ?: card.str("poster"), Modifier.fillMaxSize().graphicsLayer { alpha = 0.45f })
@@ -588,13 +601,22 @@ private fun DetailScreen(nav: Nav, card: JSONObject) {
                 items(seasons) { s -> FilterChip(s == current, { season = s }, { Text("Season $s") }) }
             }
         }
+        if (shown.size > 8) item {
+            AssistChip(
+                { scope.launch { list.animateScrollToItem(list.layoutInfo.totalItemsCount - 1) } },
+                { Text("ไปตอนล่าสุด") }, Modifier.padding(horizontal = 16.dp),
+                leadingIcon = { Icon(Icons.Default.KeyboardDoubleArrowDown, null, Modifier.size(18.dp)) },
+            )
+        }
         itemsIndexed(shown, key = { _, e -> e.getString("url") }) { i, e ->
             val epUrl = e.getString("url")
             val num = e.optDouble("num")
             val info = if (num % 1.0 == 0.0) epMeta[num.toInt()] else null
             val name = info?.str("title")
             val preview = info?.str("thumbnail")
-            Column(Modifier.fillMaxWidth().padding(16.dp, 4.dp).clip(RoundedCornerShape(10.dp)).background(Panel).bounceClick { play(e) }) {
+            // watched to the end: dimmed
+            val seen = (Lib.fraction(epUrl) ?: 0f) >= 0.9f
+            Column(Modifier.fillMaxWidth().padding(16.dp, 4.dp).graphicsLayer { alpha = if (seen) 0.5f else 1f }.clip(RoundedCornerShape(10.dp)).background(Panel).bounceClick { play(e) }) {
                 Row(Modifier.fillMaxWidth().padding(8.dp), verticalAlignment = Alignment.CenterVertically) {
                     Box(Modifier.width(128.dp).aspectRatio(16f / 9f).clip(RoundedCornerShape(8.dp)), contentAlignment = Alignment.Center) {
                         Poster(preview ?: fallback, Modifier.fillMaxSize().graphicsLayer { alpha = if (preview != null) 1f else 0.45f })
@@ -603,7 +625,7 @@ private fun DetailScreen(nav: Nav, card: JSONObject) {
                         }
                     }
                     Column(Modifier.weight(1f).padding(start = 12.dp)) {
-                        Text(e.getString("label"), color = if (epUrl == last?.str("ep_url")) Accent else Color.Unspecified)
+                        Text(e.getString("label") + if (seen) "  ✓" else "", color = if (epUrl == last?.str("ep_url")) Accent else Color.Unspecified)
                         name?.let { Text(it, color = Muted, fontSize = 12.sp, maxLines = 2, overflow = TextOverflow.Ellipsis) }
                         info?.optInt("length")?.takeIf { it > 0 }?.let { Text("$it นาที", color = Muted, fontSize = 11.sp) }
                     }
