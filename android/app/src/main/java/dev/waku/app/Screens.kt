@@ -6,6 +6,7 @@ import androidx.activity.compose.BackHandler
 import androidx.compose.animation.*
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListScope
@@ -253,12 +254,31 @@ private fun SearchField(text: String, onChange: (String) -> Unit, onSearch: () -
 private fun SearchScreen(nav: Nav, route: Route.Search) {
     var text by rememberSaveable { mutableStateOf(route.query) }
     var query by rememberSaveable { mutableStateOf(route.query) }
+    val context = LocalContext.current
+    LaunchedEffect(Unit) { if (route.query.isNotEmpty()) SearchHistory.add(context, route.query) }
     Column(Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding()) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             IconButton({ nav.back() }) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "กลับ") }
-            SearchField(text, { text = it }, { query = text.trim() }, Modifier.weight(1f).padding(end = 12.dp))
+            SearchField(text, { text = it }, { query = text.trim(); if (query.isNotEmpty()) SearchHistory.add(context, query) }, Modifier.weight(1f).padding(end = 12.dp))
         }
-        if (query.isEmpty()) return@Column
+        // typing (or nothing asked yet): earlier searches that fit, instead of results
+        if (query.isEmpty() || text.trim() != query) {
+            var history by remember { mutableStateOf(SearchHistory.all(context)) }
+            val fits = history.filter { text.isBlank() || it.contains(text.trim(), ignoreCase = true) }
+            Column(Modifier.padding(horizontal = 16.dp)) {
+                if (history.isNotEmpty() && text.isBlank()) Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Text("ค้นหาล่าสุด", color = Muted, fontSize = 13.sp, modifier = Modifier.weight(1f))
+                    TextButton({ SearchHistory.clear(context); history = emptyList() }) { Text("ล้าง") }
+                }
+                fits.forEach { h ->
+                    Row(Modifier.fillMaxWidth().clickable { text = h; query = h; SearchHistory.add(context, h) }.padding(vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Icon(Icons.Default.History, null, tint = Muted, modifier = Modifier.size(18.dp))
+                        Text(h, modifier = Modifier.padding(start = 12.dp))
+                    }
+                }
+            }
+            return@Column
+        }
         var attempt by remember { mutableIntStateOf(0) }
         val found = remember(query, attempt) { Search(query, route.fallback?.takeIf { query == route.query }) }
         LaunchedEffect(found) { found.run() }
@@ -267,7 +287,8 @@ private fun SearchScreen(nav: Nav, route: Route.Search) {
         if (!found.busy && found.cards.isEmpty()) Message("ไม่พบ \"$query\" — ลองพิมพ์ชื่อสั้นลง หรือชื่ออังกฤษ/โรมาจิ") { attempt++ }
         LazyVerticalGrid(grid, contentPadding = gridPad, horizontalArrangement = gap, verticalArrangement = gap) {
             items(found.cards, key = { it.getString("source") + it.getString("url") }) { c ->
-                PosterCard(c.getString("title"), c.str("poster"), Modifier.animateItem(), c.str("source")) { nav.open(c) }
+                val more = c.optJSONArray("also")?.length() ?: 0
+                PosterCard(c.getString("title"), c.str("poster"), Modifier.animateItem(), c.str("source") + if (more > 0) " +$more" else "") { nav.open(c) }
             }
         }
     }

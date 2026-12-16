@@ -1,5 +1,6 @@
 package dev.waku.app
 
+import android.content.Context
 import kotlinx.coroutines.async
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Deferred
@@ -99,6 +100,14 @@ fun PosterCard(title: String, poster: String?, modifier: Modifier = Modifier, ba
         }
         Text(title, fontSize = 12.sp, lineHeight = 16.sp, minLines = 2, maxLines = 2, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(top = 4.dp))
     }
+}
+
+/** The last searches, newest first. */
+object SearchHistory {
+    private fun prefs(c: Context) = c.getSharedPreferences("waku", Context.MODE_PRIVATE)
+    fun all(c: Context): List<String> = prefs(c).getString("search_history", "")!!.split('\n').filter { it.isNotBlank() }
+    fun add(c: Context, q: String) = prefs(c).edit().putString("search_history", (listOf(q) + all(c).filter { !it.equals(q, true) }).take(12).joinToString("\n")).apply()
+    fun clear(c: Context) = prefs(c).edit().remove("search_history").apply()
 }
 
 @Composable

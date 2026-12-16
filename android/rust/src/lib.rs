@@ -161,7 +161,16 @@ fn dispatch(op: &str, a: &Value) -> Result<Value> {
             scored.sort_by(|a, b| b.0.total_cmp(&a.0));
             let good = scored.first().is_some_and(|x| x.0 >= 0.85);
             let list: Vec<AnimeCard> = scored.into_iter().filter(|x| x.0 >= if good { 0.8 } else { 0.5 }).map(|x| x.1).collect();
-            json!({"items": list, "good": good})
+            // the same show on several sites is one card (the best one first); the others ride along as "also"
+            let mut groups: Vec<(AnimeCard, Vec<Value>)> = Vec::new();
+            for c in list {
+                match groups.iter_mut().find(|g| waku_core::text::same_show(&g.0.title, &c.title)) {
+                    Some(g) => g.1.push(json!({"source": c.source, "url": c.url})),
+                    None => groups.push((c, Vec::new())),
+                }
+            }
+            let items: Vec<Value> = groups.into_iter().map(|(c, also)| { let mut v = json!(c); v["also"] = json!(also); v }).collect();
+            json!({"items": items, "good": good})
         }
         // another spelling to try (romaji), for Thai / mistyped / English titles
         "suggest" => {
