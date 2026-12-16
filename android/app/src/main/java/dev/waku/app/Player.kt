@@ -3,13 +3,17 @@ package dev.waku.app
 import android.app.Activity
 import android.content.Context
 import android.widget.Toast
+import android.os.Build
 import android.util.Log
+import android.util.Rational
 import android.content.pm.ActivityInfo
 import android.view.WindowManager
 import androidx.annotation.OptIn
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.core.*
+import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
@@ -25,6 +29,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextOverflow
@@ -48,6 +53,14 @@ import androidx.media3.ui.PlayerView
 import kotlinx.coroutines.*
 import kotlinx.coroutines.channels.Channel
 import org.json.JSONObject
+
+/** Picture-in-picture: whether the player screen is up, and whether the window is the small one. */
+object Pip {
+    var active by mutableStateOf(false)
+    var inPip by mutableStateOf(false)
+}
+
+fun pipParams(): android.app.PictureInPictureParams = android.app.PictureInPictureParams.Builder().setAspectRatio(Rational(16, 9)).build()
 
 /** ExoPlayer plus what one link needs: its headers, and ready / error / ended as events. */
 @OptIn(UnstableApi::class)
@@ -167,9 +180,14 @@ fun PlayerScreen(nav: Nav, route: Route.Play) {
         val bars = WindowInsetsControllerCompat(window, window.decorView)
         activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        // leaving the app (home) shrinks the video into a small window instead of stopping it
+        Pip.active = true
+        if (Build.VERSION.SDK_INT >= 31) activity.setPictureInPictureParams(android.app.PictureInPictureParams.Builder().setAspectRatio(Rational(16, 9)).setAutoEnterEnabled(true).build())
         bars.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
         bars.hide(WindowInsetsCompat.Type.systemBars())
         onDispose {
+            Pip.active = false
+            if (Build.VERSION.SDK_INT >= 31) activity.setPictureInPictureParams(android.app.PictureInPictureParams.Builder().setAutoEnterEnabled(false).build())
             save()
             player.release()
             bars.show(WindowInsetsCompat.Type.systemBars())
@@ -177,6 +195,7 @@ fun PlayerScreen(nav: Nav, route: Route.Play) {
             activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
         }
     }
+    LaunchedEffect(Pip.inPip) { if (Pip.inPip) controls = false }
     LifecycleEventEffect(Lifecycle.Event.ON_STOP) { player.pause(); save() }
 
     // find a link that plays: every server of this source, then the same episode on other sources
@@ -256,7 +275,7 @@ fun PlayerScreen(nav: Nav, route: Route.Play) {
         }
         if (!done) {
             failed = true
-            status = "หาลิงก์ที่เล่นได้ไม่เจอ\n${lastError.lineSequence().first()}"
+            status = "หาลิงก์ที่เล่นได้ไม่เจอ\n${friendly(lastError.lineSequence().first())}\nลองเปลี่ยนเซิร์ฟเวอร์ที่ปุ่มบนขวา หรือกดลองใหม่"
         } else {
             save(ended = true)
             if (Prefs.autoNext && index + 1 < route.episodes.size) go(index + 1)
@@ -317,9 +336,10 @@ fun PlayerScreen(nav: Nav, route: Route.Play) {
             onTap = { controls = !controls }, onSwipe = { controls = false }, onJump = ::jump, onPause = ::pause,
             time = { if (status == null) Triple(player.currentPosition, player.bufferedPosition, player.duration.coerceAtLeast(0)) else Triple(0L, 0L, 0L) },
             onSeek = { player.seekTo(it); time = time.copy(first = it) },
+            onFast = { player.setPlaybackSpeed(if (it) 2f else 1f) },
         )
 
-        val bars = controls || status != null || menus > 0
+        val bars = (controls || status != null || menus > 0) && !Pip.inPip
         AnimatedVisibility(controls && status == null && !scrubbing, enter = fadeIn(), exit = fadeOut()) {
             Box(Modifier.fillMaxSize().background(Color(0x66000000)))
         }
@@ -350,6 +370,7 @@ fun PlayerScreen(nav: Nav, route: Route.Play) {
                     Text(detail.getString("title"), color = Color.White, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     Text(listOfNotNull(episode.getString("label"), server?.str("source"), server?.str("server")).joinToString(" · "), color = Muted, fontSize = 12.sp)
                 }
+                IconButton({ activity.enterPictureInPictureMode(pipParams()) }) { Icon(Icons.Default.PictureInPictureAlt, "ภาพเล็ก") }
                 Menu(Icons.Default.Dns, "เซิร์ฟเวอร์", { menus += it }, servers.map { it.getString("server") to { retry(it, null) } })
                 val heights = links.mapNotNull { it.optInt("height").takeIf { h -> h > 0 } }.distinct()
                 if (heights.size > 1) Menu(Icons.Default.HighQuality, "ความชัด", { menus += it }, heights.map { h -> "${h}p" to { retry(server, h) } })
@@ -369,9 +390,14 @@ fun PlayerScreen(nav: Nav, route: Route.Play) {
             )
         }
 
-        AnimatedVisibility(skip != null, Modifier.align(Alignment.BottomEnd).padding(end = 32.dp, bottom = 88.dp), enter = slideInHorizontally { it } + fadeIn(), exit = fadeOut()) {
+        AnimatedVisibility(
+            skip != null && !Pip.inPip, Modifier.align(Alignment.BottomEnd).padding(end = 32.dp, bottom = 88.dp),
+            enter = slideInHorizontally(spring(Spring.DampingRatioMediumBouncy)) { it } + fadeIn(), exit = slideOutHorizontally { it } + fadeOut(),
+        ) {
             val s = skip
-            Button({ s?.let { player.seekTo((it.getDouble("end") * 1000).toLong()) } }) {
+            // a gentle pulse draws the eye without covering the picture
+            val pulse by rememberInfiniteTransition(label = "skip").animateFloat(1f, 1.07f, infiniteRepeatable(tween(800), RepeatMode.Reverse), label = "pulse")
+            Button({ s?.let { player.seekTo((it.getDouble("end") * 1000).toLong()) } }, Modifier.graphicsLayer { scaleX = pulse; scaleY = pulse }) {
                 Text(if (s?.optString("kind")?.contains("ed") == true) "ข้ามเพลงปิด" else "ข้ามเพลงเปิด")
             }
         }

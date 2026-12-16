@@ -30,6 +30,15 @@ class MainActivity : ComponentActivity() {
         take(intent)
     }
 
+    override fun onUserLeaveHint() {
+        if (Pip.active && Build.VERSION.SDK_INT < 31) enterPictureInPictureMode(pipParams())
+    }
+
+    override fun onPictureInPictureModeChanged(isInPictureInPictureMode: Boolean, newConfig: android.content.res.Configuration) {
+        super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
+        Pip.inPip = isInPictureInPictureMode
+    }
+
     private fun take(intent: Intent) {
         Share.offer(intent.dataString ?: intent.getStringExtra(Intent.EXTRA_TEXT))
     }

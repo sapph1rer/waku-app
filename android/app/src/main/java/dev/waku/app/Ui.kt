@@ -110,10 +110,24 @@ object SearchHistory {
     fun clear(c: Context) = prefs(c).edit().remove("search_history").apply()
 }
 
+/** A raw error turned into what happened and what to do; anything not recognised is left as it is. */
+fun friendly(raw: String): String {
+    val t = raw.lowercase()
+    return when {
+        "unable to resolve" in t || "no address" in t || "dns" in t || "network is unreachable" in t -> "ไม่มีอินเทอร์เน็ต ตรวจสอบการเชื่อมต่อแล้วลองใหม่"
+        "timed out" in t || "timeout" in t || "error sending request" in t -> "เว็บตอบช้าหรือเชื่อมต่อไม่ได้ ลองใหม่อีกครั้ง หรือลองแหล่งอื่น"
+        "404" in t -> "ไม่พบหน้านี้ เว็บอาจลบหรือย้ายไปแล้ว ลองแหล่งอื่น"
+        "403" in t || "cloudflare" in t || "challenge" in t -> "เว็บกันการเข้าถึงอยู่ ลองใหม่ภายหลัง หรือลองแหล่งอื่น"
+        "429" in t || "too many" in t -> "ขอข้อมูลถี่เกินไป รอสักครู่แล้วลองใหม่"
+        "50" in t && ("status" in t || "http" in t) -> "เว็บมีปัญหาชั่วคราว ลองใหม่ภายหลัง"
+        else -> raw
+    }
+}
+
 @Composable
 fun Message(text: String, retry: (() -> Unit)? = null) {
     Column(Modifier.fillMaxWidth().padding(32.dp), horizontalAlignment = Alignment.CenterHorizontally) {
-        Text(text, color = Muted, textAlign = TextAlign.Center, maxLines = 6, overflow = TextOverflow.Ellipsis)
+        Text(friendly(text), color = Muted, textAlign = TextAlign.Center, maxLines = 6, overflow = TextOverflow.Ellipsis)
         if (retry != null) TextButton(retry) { Text("ลองใหม่") }
     }
 }

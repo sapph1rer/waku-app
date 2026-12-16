@@ -68,7 +68,7 @@ private fun brightnessMax(context: Context): Int {
  * 10 more, the middle pauses), swipe sideways to seek, up / down for brightness (left) and volume (right).
  */
 @Composable
-fun PlayerGestures(onTap: () -> Unit, onSwipe: () -> Unit, onJump: (Int) -> Unit, onPause: () -> Unit, time: () -> Triple<Long, Long, Long>, onSeek: (Long) -> Unit) {
+fun PlayerGestures(onTap: () -> Unit, onSwipe: () -> Unit, onJump: (Int) -> Unit, onPause: () -> Unit, time: () -> Triple<Long, Long, Long>, onSeek: (Long) -> Unit, onFast: (Boolean) -> Unit) {
     val activity = LocalContext.current as Activity
     val audio = remember { activity.getSystemService(Context.AUDIO_SERVICE) as AudioManager }
     val scope = rememberCoroutineScope()
@@ -82,6 +82,8 @@ fun PlayerGestures(onTap: () -> Unit, onSwipe: () -> Unit, onJump: (Int) -> Unit
     val swipe by rememberUpdatedState(onSwipe)
     val seek by rememberUpdatedState(onJump)
     val pause by rememberUpdatedState(onPause)
+    val fastSpeed by rememberUpdatedState(onFast)
+    var fast by remember { mutableStateOf(false) }
 
     fun add(side: Int, at: Offset) {
         val before = jump?.takeIf { it.seconds > 0 == side > 0 }
@@ -102,7 +104,11 @@ fun PlayerGestures(onTap: () -> Unit, onSwipe: () -> Unit, onJump: (Int) -> Unit
             .pointerInput(Unit) {
                 var pending: Job? = null
                 var lastSide = 0
-                detectTapGestures(onTap = {
+                detectTapGestures(
+                    // hold to run at 2x, let go to come back
+                    onPress = { tryAwaitRelease(); if (fast) { fast = false; fastSpeed(false) } },
+                    onLongPress = { fast = true; fastSpeed(true); swipe() },
+                    onTap = {
                     val side = if (it.x < size.width * 0.4f) -1 else if (it.x > size.width * 0.6f) 1 else 0
                     val running = jump
                     if (side != 0 && running != null && (running.seconds > 0) == (side > 0)) {
@@ -183,6 +189,14 @@ fun PlayerGestures(onTap: () -> Unit, onSwipe: () -> Unit, onJump: (Int) -> Unit
             jump != null, Modifier.align(if (forward) Alignment.CenterEnd else Alignment.CenterStart).fillMaxHeight().fillMaxWidth(0.4f),
             enter = fadeIn(tween(80)), exit = fadeOut(tween(300)),
         ) { JumpFlash(shownJump) }
+
+        AnimatedVisibility(fast, Modifier.align(Alignment.TopCenter).padding(top = 28.dp), enter = fadeIn() + scaleIn(initialScale = 0.8f), exit = fadeOut()) {
+            val run by rememberInfiniteTransition(label = "fast").animateFloat(0f, 3f, infiniteRepeatable(tween(600, easing = LinearEasing)), label = "arrows")
+            Row(Modifier.clip(RoundedCornerShape(20.dp)).background(Color(0x99000000)).padding(horizontal = 14.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+                Text("2x", color = Color.White, fontSize = 15.sp)
+                repeat(3) { i -> Icon(Icons.Default.PlayArrow, null, tint = Color.White.copy(alpha = if (run.toInt() == i) 1f else 0.35f), modifier = Modifier.size(18.dp)) }
+            }
+        }
 
         // seeking: the time at the top and a thin line at the bottom, the picture stays clear
         var shownScrub by remember { mutableStateOf(0L to 0L) }
