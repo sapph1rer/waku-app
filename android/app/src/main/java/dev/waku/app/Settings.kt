@@ -126,6 +126,21 @@ fun SettingsScreen(nav: Nav) {
             Text("แคชตอนนี้ ${size?.let { "%.1f MB".format(it / 1048576.0) } ?: "…"}")
             Text("รูปเก็บไม่เกิน 200 MB ของเก่าถูกลบเอง ประวัติและ My List ไม่ถูกลบ", color = Muted, fontSize = 12.sp)
             OutlinedButton({ clearAllCaches(context); cleared++ }, Modifier.padding(top = 8.dp)) { Text("ล้างแคช") }
+
+            Head("อัปเดต")
+            var status by remember { mutableStateOf<String?>(null) }
+            var busy by remember { mutableStateOf(false) }
+            Text("เวอร์ชันที่ใช้ ${Updates.current(context)}")
+            status?.let { Text(it, color = Muted, fontSize = 12.sp) }
+            OutlinedButton({
+                scope.launch {
+                    busy = true
+                    status = runCatching { Updates.run(context) }
+                        .map { if (it == null) "เป็นเวอร์ชันล่าสุดแล้ว" else "มีเวอร์ชันใหม่ ${it.version}" }
+                        .getOrElse { if (it is CancellationException) throw it; "ตรวจสอบไม่ได้: ${it.message}" }
+                    busy = false
+                }
+            }, Modifier.padding(top = 8.dp), enabled = !busy) { Text(if (busy) "กำลังตรวจสอบ…" else "ตรวจสอบอัปเดต") }
             Spacer(Modifier.height(24.dp))
         }
     }

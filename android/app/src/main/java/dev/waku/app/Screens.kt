@@ -90,7 +90,10 @@ fun WakuApp() {
         if (card != null) nav.open(card) else Toast.makeText(context, "เปิดลิงก์นี้ไม่ได้", Toast.LENGTH_LONG).show()
         Share.pending = null
     }
+    UpdateDialog()
     LaunchedEffect(Unit) {
+        // every launch: is there a newer release? (quietly: offline is not an error here)
+        launch { runCatching { Updates.run(context) } }
         runCatching { Lib.refresh() }
         runCatching { Prefs.refresh() }
         runCatching { if (Core.ask("updateRules") == true) clearCache() }
@@ -291,6 +294,12 @@ private class Search(private val query: String, private val fallback: String?) {
                 other = alt
                 ask(sources, alt)
             }
+        }
+        // a long title the sites do not know in full: try its first word
+        val first = query.trim().split(Regex("\\s+")).firstOrNull { it.length >= 4 }
+        if (cards.isEmpty() && first != null && first != query.trim()) {
+            other = first
+            ask(sources, first)
         }
         busy = false
         if (cards.isNotEmpty()) searches[query] = this
