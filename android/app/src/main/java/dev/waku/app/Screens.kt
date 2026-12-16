@@ -16,6 +16,7 @@ import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.grid.*
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.interaction.collectIsDraggedAsState
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.shape.CircleShape
@@ -223,9 +224,11 @@ private fun Hero(nav: Nav, source: String) {
     val start = Int.MAX_VALUE / 2 - Int.MAX_VALUE / 2 % cards.size
     val pager = rememberPagerState(start) { Int.MAX_VALUE }
     // the timer starts over after every page change, and never runs while a finger is on the cards
-    LaunchedEffect(pager.currentPage) {
+    // settledPage, not currentPage: that one changes halfway, which would cancel our own animation there
+    val dragged by pager.interactionSource.collectIsDraggedAsState()
+    LaunchedEffect(pager.settledPage, dragged) {
+        if (dragged) return@LaunchedEffect
         delay(5000)
-        while (pager.isScrollInProgress) delay(500)
         pager.animateScrollToPage(pager.currentPage + 1, animationSpec = tween(700))
     }
     HorizontalPager(pager, Modifier.fillMaxWidth().height(260.dp)) { n ->
