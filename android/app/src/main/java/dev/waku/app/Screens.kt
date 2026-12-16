@@ -1,5 +1,6 @@
 package dev.waku.app
 
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.ui.platform.LocalContext
 import android.widget.Toast
@@ -218,16 +219,20 @@ private fun Hero(nav: Nav, source: String) {
         if (latest.value == null) Box(Modifier.fillMaxWidth().height(260.dp).shimmer())
         return
     }
-    val pager = rememberPagerState { cards.size }
-    LaunchedEffect(pager) {
-        while (true) {
-            delay(5000)
-            pager.animateScrollToPage((pager.currentPage + 1) % cards.size, animationSpec = tween(700))
-        }
+    // endless in both directions: no long scroll back from the last card to the first
+    val start = Int.MAX_VALUE / 2 - Int.MAX_VALUE / 2 % cards.size
+    val pager = rememberPagerState(start) { Int.MAX_VALUE }
+    // the timer starts over after every page change, and never runs while a finger is on the cards
+    LaunchedEffect(pager.currentPage) {
+        delay(5000)
+        while (pager.isScrollInProgress) delay(500)
+        pager.animateScrollToPage(pager.currentPage + 1, animationSpec = tween(700))
     }
-    HorizontalPager(pager, Modifier.fillMaxWidth().height(260.dp)) { i ->
-        val c = cards[i]
-        Box(Modifier.fillMaxSize().bounceClick { nav.open(c) }) {
+    HorizontalPager(pager, Modifier.fillMaxWidth().height(260.dp)) { n ->
+        val c = cards[n % cards.size]
+        val i = n
+        // no press-and-shrink here: it flickers when a swipe starts
+        Box(Modifier.fillMaxSize().clipToBounds().clickable { nav.open(c) }) {
             // slight parallax while swiping
             Poster(c.str("poster"), Modifier.fillMaxSize().graphicsLayer {
                 translationX = (pager.currentPage - i + pager.currentPageOffsetFraction) * size.width * 0.35f
