@@ -330,6 +330,20 @@ fn dispatch(op: &str, a: &Value) -> Result<Value> {
             l.save();
             Value::Null
         }
+        // marked by hand; with `card` and `ep` the last one also becomes the show's place in History
+        "mark" => {
+            let seen: bool = arg(a, "seen")?;
+            if seen && !a["ep"].is_null() {
+                let (card, ep): (AnimeCard, Episode) = (arg(a, "card")?, arg(a, "ep")?);
+                library().watched(&card, ep.num, &ep.label, &ep.url, ep.dub);
+            }
+            let urls: Vec<String> = arg(a, "urls")?;
+            let mut l = library();
+            l.mark(&urls, seen);
+            l.save();
+            drop(l); // library_json locks it again
+            library_json()?
+        }
         "resume" => json!(library().resume_point(&str_of(a, "url"))),
         "unwatch" => {
             library().unwatch(&str_of(a, "url"));

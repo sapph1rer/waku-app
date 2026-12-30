@@ -287,6 +287,20 @@ impl Library {
         }
     }
 
+    /// Marked by hand: these episodes were watched to the end (somewhere else, perhaps), or were not watched at all.
+    /// Saved by the caller.
+    pub fn mark(&mut self, ep_urls: &[String], seen: bool) {
+        if seen {
+            for u in ep_urls {
+                let dur = self.progress.get(u).map(|p| p.dur).filter(|d| *d > 0.0).unwrap_or(24.0 * 60.0); // not known yet: a usual one
+                self.set_progress(u, dur, dur, true);
+            }
+        } else {
+            self.progress.retain(|u, _| !ep_urls.contains(u));
+            self.history.retain(|h| !ep_urls.contains(&h.ep_url));
+        }
+    }
+
     /// Where to start an episode: the saved position unless it was (almost) finished.
     pub fn resume_point(&self, ep_url: &str) -> f64 {
         match self.progress.get(ep_url) {
@@ -334,5 +348,24 @@ impl Library {
         }
         kept.sort_by(|a, b| b.when.cmp(&a.when));
         self.history = kept;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn marking_episodes() {
+        let urls: Vec<String> = (1..=3).map(|n| format!("https://x/{n}")).collect();
+        let mut l = Library::default();
+        l.set_progress(&urls[1], 60.0, 1400.0, false);
+        l.mark(&urls[..2], true);
+        assert_eq!(l.fraction(&urls[0]), Some(1.0));
+        assert_eq!(l.progress[&urls[1]].dur, 1400.0, "a known length stays");
+        assert_eq!(l.resume_point(&urls[1]), 0.0, "watched to the end: starts over");
+        assert_eq!(l.fraction(&urls[2]), None);
+        l.mark(&urls[1..], false);
+        assert_eq!((l.fraction(&urls[0]), l.fraction(&urls[1])), (Some(1.0), None));
     }
 }

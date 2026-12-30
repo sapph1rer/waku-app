@@ -859,6 +859,25 @@ impl WpSource {
             push(&mut out, "Main".into(), ServerKind::Direct(u));
         }
 
+        // anime-masterx: `onclick="…load_video_http(3)"` shows `<site>/embed/<id>&multi=link3`, one button per link it has
+        if let Some((_, rest)) = html.split_once("/embed/")
+            && let Some((id, _)) = rest.split_once("&multi=link")
+            && !id.is_empty()
+            && id.bytes().all(|b| b.is_ascii_digit())
+        {
+            for part in html.split("load_video_http(").skip(1) {
+                let n: String = part.chars().take_while(|c| c.is_ascii_digit()).collect();
+                if !n.is_empty()
+                    && let Some(u) = abs(ep_url, &format!("/embed/{id}&multi=link{n}"))
+                {
+                    push(&mut out, format!("Server {n}"), ServerKind::Direct(u));
+                }
+            }
+            if !out.is_empty() {
+                return out; // the page's iframes are only the script's template
+            }
+        }
+
         // <select> / tab buttons whose value is a URL, an <iframe>, or base64 of one
         // (alpha-hen: `<div class="mp-s-sl" data-id="https://…">Main Player</div>`)
         for el in doc.select(&sel_must("option[value], [data-src], [data-embed], [data-url], [data-video], [data-iframe], [data-link], .mp-s-sl[data-id]")) {
@@ -1164,6 +1183,28 @@ fn relabel(eps: &mut [Episode]) {
     }
 }
 
+impl WpSource {
+    fn is_adult_page(&self, html: &str) -> bool {
+        !self.p.adult_marker.is_empty() && html.contains(&self.p.adult_marker)
+    }
+
+    /// A general site that also lists 18+ shows: opens each show's page and leaves those (and unreadable ones) out.
+    fn without_adult(&self, mut cards: Vec<AnimeCard>) -> Vec<AnimeCard> {
+        if self.p.adult_marker.is_empty() {
+            return cards;
+        }
+        for c in &mut cards {
+            if !c.url.ends_with('/') {
+                c.url.push('/'); // its search leaves it out: the same show must have one address (My List, History)
+            }
+        }
+        let ok = par_map(&cards, 8, |c| self.get(&c.url).is_ok_and(|h| !self.is_adult_page(&h)));
+        let mut ok = ok.into_iter();
+        cards.retain(|_| ok.next().unwrap_or(false));
+        cards
+    }
+}
+
 impl Source for WpSource {
     fn warm(&self) {
         if !self.p.sitemap_index {
@@ -1210,7 +1251,7 @@ impl Source for WpSource {
                 Ok(html) => {
                     let cards = self.extract_cards(&html, &u, false);
                     if !cards.is_empty() {
-                        return Ok(cards);
+                        return Ok(self.without_adult(cards));
                     }
                     last_err = Some(anyhow!("{u}: no anime cards recognised"));
                 }
@@ -1250,7 +1291,8 @@ impl Source for WpSource {
                 u = u.replacen("/?", &format!("/page/{page}/?"), 1);
             }
             let html = match self.get(&u) {
-                Ok(h) => h,
+                // some mark the words that were found, even inside alt=""
+                Ok(h) => h.replace("<b>", "").replace("</b>", ""),
                 Err(e) => {
                     if page == 1 {
                         remote_err = Some(e);
@@ -1342,15 +1384,14 @@ impl Source for WpSource {
         });
         let top = scored.first().map(|x| x.0).unwrap_or(0.0);
         let cutoff = (top - 0.4).max(0.3);
-        Ok(scored
-            .into_iter()
-            .filter(|x| x.0 >= cutoff)
-            .map(|x| x.1)
-            .collect())
+        Ok(self.without_adult(scored.into_iter().filter(|x| x.0 >= cutoff).map(|x| x.1).collect()))
     }
 
     fn detail(&self, url: &str) -> Result<AnimeDetail> {
         let html = self.get(url)?;
+        if self.is_adult_page(&html) {
+            bail!("this title is 18+ and is not shown from this source");
+        }
         // an episode page was opened: jump to its series page when one is linked
         if self.is_episode_url(url, "") && self.series_re.is_some() {
             let doc = Html::parse_document(&html);
@@ -1435,6 +1476,9 @@ impl Source for WpSource {
         };
         let referer = if embed == page { format!("{}/", self.p.base) } else { page.to_string() };
         if let Some(m) = crate::media::find_media(&self.http, &embed, &referer, tr) {
+            if m.urls.is_empty() {
+                bail!("the video is gone from this server");
+            }
             let hls = m.urls.iter().any(|u| u.hls);
             let urls: Vec<String> = m.urls.iter().map(|u| u.url.clone()).collect();
             let mut variants: Vec<Variant> = m.urls.iter().map(|u| Variant { height: u.height, url: u.url.clone() }).collect();
@@ -1571,6 +1615,21 @@ mod tests {
         );
         let d = s.parse_detail(&html, "https://aki-h.com/enjo-kouhai/");
         assert_eq!(d.episodes.iter().map(|e| e.num).collect::<Vec<_>>(), vec![1.0, 2.0]);
+    }
+
+    #[test]
+    fn masterx_servers_and_adult_pages() {
+        let s = src("masterx");
+        let html = r#"<li onclick="if (!window.x) return false; load_video_http(1)"></li><li onclick="load_video_http(5)"></li>
+          <script>function load_video_http(a) { var url = "https://www.anime-masterx.com/embed/68332&multi=link5"; } load_video_http(1);</script>"#;
+        let v = s.servers_from_html(html, "https://www.anime-masterx.com/mushen-ji-ep-115/");
+        assert_eq!(v.iter().map(|x| x.name.as_str()).collect::<Vec<_>>(), vec!["Server 1", "Server 5"]);
+        assert!(matches!(&v[1].kind, ServerKind::Direct(u) if u == "https://www.anime-masterx.com/embed/68332&multi=link5"));
+        // the menu of every page names the category, the show's own list has a bar after it
+        let link = r#"<a href="https://www.anime-masterx.com/category/h-anime/">H-Anime</a>"#;
+        assert!(!s.is_adult_page(&format!("<li>{link}</li>")));
+        assert!(s.is_adult_page(&format!("<h4>{link} | </h4>")));
+        assert!(!src("fairy").is_adult_page(html));
     }
 
     #[test]

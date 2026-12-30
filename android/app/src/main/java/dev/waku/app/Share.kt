@@ -3,10 +3,30 @@ package dev.waku.app
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.os.Build
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import org.json.JSONObject
+
+/** A problem described as text the user reads, adds to and sends where they like; the app itself sends nothing. */
+object Report {
+    private val link = Regex("""https?://([^/\s"')]+)[^\s"')]*""")
+
+    /** `facts`: name to value, blank ones are left out. Links in `cause` are cut to the site: they can carry the IP address and sessions. */
+    fun send(context: Context, facts: List<Pair<String, String?>> = emptyList(), cause: String = "", player: String = "") {
+        val text = buildString {
+            appendLine("รายงานปัญหา Waku")
+            appendLine("อาการที่เจอ: ")
+            appendLine()
+            facts.forEach { (k, v) -> if (!v.isNullOrBlank()) appendLine("$k: $v") }
+            if (cause.isNotBlank()) appendLine("สาเหตุ: ${cause.lines().filter { it.isNotBlank() }.joinToString("; ").replace(link, "$1").take(300)}")
+            append("แอป ${Updates.current(context)} · Android ${Build.VERSION.RELEASE} · ${Build.MANUFACTURER} ${Build.MODEL}")
+            if (player.isNotBlank()) append("\n\n$player")
+        }
+        context.startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, text), "ส่งรายงานปัญหา"))
+    }
+}
 
 /** Anime sent between Waku users as waku://anime?s=<source>&u=<page>&t=<title>. 18+ sources are never shared. */
 object Share {

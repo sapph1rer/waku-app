@@ -106,6 +106,10 @@ fun SettingsScreen(nav: Nav) {
                 Toggle(Icons.Outlined.Headphones, "เล่นเสียงต่อเมื่อออกจากแอป", "รวมถึงตอนล็อกจอ ควบคุมได้จากการแจ้งเตือนและหูฟัง", background) { background = it; Background.set(context, it) }
             }
 
+            Group("ความเป็นส่วนตัว") {
+                Toggle(Icons.Outlined.VisibilityOff, "โหมดไม่บันทึกประวัติ", "ระหว่างเปิดอยู่จะไม่เก็บประวัติ จุดที่ดูค้าง และคำค้น ของเดิมไม่ถูกลบ", Incognito.on) { Incognito.set(context, it) }
+            }
+
             var notify by remember { mutableStateOf(NewEps.enabled(context)) }
             Group("แจ้งเตือน") {
                 Toggle(Icons.Outlined.NotificationsActive, "ตอนใหม่ของเรื่องที่บันทึก", "เช็กให้ทุก 6 ชั่วโมงเมื่อมีอินเทอร์เน็ต", notify) { notify = it; NewEps.enable(context, it) }
@@ -163,6 +167,7 @@ fun SettingsScreen(nav: Nav) {
                         busy = false
                     }
                 }
+                Item(Icons.Outlined.BugReport, "รายงานปัญหา", "สร้างข้อความพร้อมรุ่นแอปและรุ่นเครื่อง แล้วเลือกเองว่าจะส่งไปที่ไหน") { Report.send(context) }
             }
         }
     }

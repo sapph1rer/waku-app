@@ -20,7 +20,13 @@ import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.grid.*
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.collectIsDraggedAsState
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.toggleable
+import androidx.compose.foundation.verticalScroll
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.shape.CircleShape
@@ -113,9 +119,10 @@ fun WakuApp() {
         Share.pending = null
     }
     UpdateDialog()
+    // every time the app is opened, also from the recent apps: is there a newer release? (quietly: offline is not an error here)
+    val scope = rememberCoroutineScope()
+    LifecycleEventEffect(Lifecycle.Event.ON_START) { scope.launch { runCatching { Updates.onOpen(context) } } }
     LaunchedEffect(Unit) {
-        // every launch: is there a newer release? (quietly: offline is not an error here)
-        launch { runCatching { Updates.run(context) } }
         runCatching { Lib.refresh() }
         runCatching { Prefs.refresh() }
         runCatching { if (Core.ask("updateRules") == true) clearCache() }
@@ -186,6 +193,7 @@ private fun Tabs(nav: Nav) {
                                 Text(tabs[t].about, color = Muted, fontSize = 13.sp)
                             }
                         }
+                        if (Incognito.on) IconButton({ nav.go(Route.Settings) }) { Icon(Icons.Outlined.VisibilityOff, "กำลังไม่บันทึกประวัติ แตะเพื่อเปลี่ยนในตั้งค่า", tint = Accent) }
                         if (t != 0) IconButton({ nav.go(Route.Search("")) }) { Icon(Icons.Default.Search, "ค้นหา") }
                         IconButton({ nav.go(Route.Settings) }) { Icon(Icons.Outlined.Settings, "ตั้งค่า") }
                     }
@@ -585,7 +593,13 @@ private fun MyList(nav: Nav) {
     if (Lib.myList.isEmpty()) return Empty(Icons.Outlined.BookmarkAdd, "ยังไม่มีเรื่องในรายการ", "เปิดหน้าเรื่องที่ชอบแล้วกด \"บันทึก\" แอปจะแจ้งให้รู้เมื่อมีตอนใหม่", "หาเรื่องดู") { nav.go(Route.Search("")) }
     val context = LocalContext.current
     var filter by rememberSaveable { mutableStateOf("") }
-    val shown = Lib.myList.filter { filter == "" || ListStatus.get(context, it.getString("url")) == filter }
+    var picked by rememberSaveable { mutableStateOf<String?>(null) }
+    var naming by remember { mutableStateOf<String?>(null) } // the group being renamed; "" = a new one
+    var deleting by remember { mutableStateOf(false) }
+    val groups = Groups.names(context)
+    val group = picked?.takeIf { it in groups }
+    val inside = group?.let { Groups.urls(context, it) }
+    val shown = Lib.myList.filter { (filter == "" || ListStatus.get(context, it.getString("url")) == filter) && (inside == null || it.getString("url") in inside) }
     Column {
         LazyRow(contentPadding = PaddingValues(horizontal = 16.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             items(listOf("" to "ทั้งหมด") + ListStatus.all) { (v, name) ->
@@ -593,7 +607,32 @@ private fun MyList(nav: Nav) {
                 FilterChip(filter == v, { filter = v }, { Text("$name $n") })
             }
         }
-        if (shown.isEmpty()) Empty(Icons.Outlined.Bookmarks, "ยังไม่มีเรื่องในสถานะนี้", "เปลี่ยนสถานะของเรื่องได้ในหน้าเรื่องนั้น")
+        LazyRow(contentPadding = PaddingValues(horizontal = 16.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            items(groups) { g ->
+                val urls = Groups.urls(context, g)
+                FilterChip(g == group, { picked = if (g == group) null else g }, { Text("$g ${Lib.myList.count { it.getString("url") in urls }}") }, leadingIcon = { Icon(Icons.Outlined.Folder, null, Modifier.size(18.dp)) })
+            }
+            item { AssistChip({ naming = "" }, { Text("สร้างกลุ่ม") }, leadingIcon = { Icon(Icons.Default.Add, null, Modifier.size(18.dp)) }) }
+        }
+        if (group != null) Row(Modifier.padding(horizontal = 8.dp)) {
+            TextButton({ naming = group }) { Text("เปลี่ยนชื่อกลุ่ม") }
+            TextButton({ deleting = true }) { Text("ลบกลุ่ม") }
+        }
+        naming?.let { old ->
+            GroupName(old, groups, { naming = null }) {
+                if (old == "") Groups.create(context, it) else Groups.rename(context, old, it)
+                picked = it
+            }
+        }
+        if (deleting && group != null) AlertDialog(
+            { deleting = false }, title = { Text("ลบกลุ่ม \"$group\"?") }, text = { Text("เรื่องในกลุ่มยังอยู่ในรายการของคุณ") },
+            confirmButton = { TextButton({ Groups.delete(context, group); deleting = false }) { Text("ลบกลุ่ม") } },
+            dismissButton = { TextButton({ deleting = false }) { Text("ยกเลิก") } },
+        )
+        if (shown.isEmpty()) {
+            if (group != null && filter == "") Empty(Icons.Outlined.Folder, "กลุ่มนี้ยังว่าง", "เปิดหน้าเรื่องที่บันทึกไว้ แล้วกด \"กลุ่ม\" เพื่อเพิ่มเข้ามา")
+            else Empty(Icons.Outlined.Bookmarks, "ไม่มีเรื่องที่ตรงกับที่เลือก", "เปลี่ยนสถานะและกลุ่มของเรื่องได้ในหน้าเรื่องนั้น")
+        }
         LazyVerticalGrid(grid, contentPadding = gridPad, horizontalArrangement = gap, verticalArrangement = gap) {
             items(shown, key = { it.getString("url") }) { c ->
                 val key = "list ${c.getString("url")}"
@@ -603,13 +642,63 @@ private fun MyList(nav: Nav) {
     }
 }
 
+/** Asks for a group's name; `old` is "" for a new group. */
+@Composable
+private fun GroupName(old: String, taken: List<String>, close: () -> Unit, done: (String) -> Unit) {
+    var text by remember { mutableStateOf(old) }
+    val name = text.trim()
+    val used = name != old && name in taken
+    AlertDialog(
+        close, title = { Text(if (old == "") "สร้างกลุ่ม" else "เปลี่ยนชื่อกลุ่ม") },
+        text = {
+            OutlinedTextField(
+                text, { text = it.take(30) }, singleLine = true, isError = used, label = { Text("ชื่อกลุ่ม") }, placeholder = { Text("เช่น รอพากย์ไทย") },
+                supportingText = if (used) ({ Text("มีกลุ่มชื่อนี้แล้ว") }) else null,
+            )
+        },
+        confirmButton = { TextButton({ close(); done(name) }, enabled = name.isNotEmpty() && !used) { Text("ตกลง") } },
+        dismissButton = { TextButton(close) { Text("ยกเลิก") } },
+    )
+}
+
+/** Which groups a show is in: tick and untick, or make a new one. */
+@Composable
+private fun GroupPicker(url: String) {
+    val context = LocalContext.current
+    var open by remember { mutableStateOf(false) }
+    var naming by remember { mutableStateOf(false) }
+    val groups = Groups.names(context)
+    val mine = groups.filter { url in Groups.urls(context, it) }
+    FilterChip(
+        mine.isNotEmpty(), { if (groups.isEmpty()) naming = true else open = true },
+        { Text(when (mine.size) { 0 -> "กลุ่ม"; 1 -> mine[0]; else -> "${mine.size} กลุ่ม" }) }, leadingIcon = { Icon(Icons.Outlined.Folder, null, Modifier.size(18.dp)) },
+    )
+    if (open) AlertDialog(
+        { open = false }, title = { Text("อยู่ในกลุ่ม") },
+        text = {
+            Column(Modifier.verticalScroll(rememberScrollState())) {
+                groups.forEach { g ->
+                    Row(Modifier.fillMaxWidth().toggleable(g in mine, role = Role.Checkbox) { Groups.put(context, g, url, it) }.padding(vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Checkbox(g in mine, null)
+                        Text(g, Modifier.padding(start = 12.dp), fontSize = 16.sp)
+                    }
+                }
+            }
+        },
+        confirmButton = { TextButton({ open = false }) { Text("เสร็จ") } },
+        dismissButton = { TextButton({ naming = true }) { Text("สร้างกลุ่ม") } },
+    )
+    if (naming) GroupName("", groups, { naming = false }) { Groups.create(context, it); Groups.put(context, it, url, true) }
+}
+
 private val thai = Locale.forLanguageTag("th")
 private fun JSONObject.time(k: String) = Instant.ofEpochSecond(optLong(k)).atZone(ZoneId.systemDefault())
 
 @Composable
 private fun History(nav: Nav) {
     val scope = rememberCoroutineScope()
-    if (Lib.history.isEmpty()) return Empty(Icons.Outlined.History, "ยังไม่มีประวัติการดู", "ตอนที่ดูแล้วจะมาอยู่ที่นี่ พร้อมจำจุดที่ดูค้างไว้", "หาเรื่องดู") { nav.go(Route.Search("")) }
+    if (Lib.history.isEmpty()) return if (Incognito.on) Empty(Icons.Outlined.VisibilityOff, "กำลังไม่บันทึกประวัติ", "ปิดโหมดนี้ได้ในตั้งค่า", "เปิดตั้งค่า") { nav.go(Route.Settings) }
+        else Empty(Icons.Outlined.History, "ยังไม่มีประวัติการดู", "ตอนที่ดูแล้วจะมาอยู่ที่นี่ พร้อมจำจุดที่ดูค้างไว้", "หาเรื่องดู") { nav.go(Route.Search("")) }
     val today = LocalDate.now()
     LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = 24.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Lib.history.groupBy { it.time("when").toLocalDate() }.forEach { (day, list) ->
@@ -752,7 +841,10 @@ private fun DetailScreen(nav: Nav, card: JSONObject, from: String?) {
     val hasBoth = episodes.any { it.optBoolean("dub") } && episodes.any { !it.optBoolean("dub") }
     val track = if (hasBoth) episodes.filter { it.optBoolean("dub") == dub } else episodes
     val seasons = track.map { it.optInt("season") }.distinct()
-    val resume = track.firstOrNull { it.getString("url") == last?.str("ep_url") }
+    fun watched(e: JSONObject) = (Lib.fraction(e.getString("url")) ?: 0f) >= 0.9f
+    // the episode of the last visit, or the one after it when that was watched to the end
+    val lastAt = track.indexOfFirst { it.getString("url") == last?.str("ep_url") }
+    val resume = track.getOrNull(lastAt)?.let { if (watched(it)) track.getOrNull(lastAt + 1) ?: it else it }
     val current = if (season in seasons) season else resume?.optInt("season") ?: seasons.firstOrNull() ?: 0
     val shown = track.filter { it.optInt("season") == current }
     val epMeta = remember(meta) { meta?.optJSONArray("eps").objects().associateBy { it.optInt("number") } }
@@ -766,6 +858,15 @@ private fun DetailScreen(nav: Nav, card: JSONObject, from: String?) {
         val full = d ?: return
         if (full.str("poster") == null && poster != null) full.put("poster", poster) // History keeps this one
         nav.go(Route.Play(full, track, track.indexOfFirst { it.getString("url") == ep.getString("url") }.coerceAtLeast(0)))
+    }
+
+    /** Marks episodes as watched (`last`: the one that becomes the place in History) or not watched. */
+    fun mark(eps: List<JSONObject>, seen: Boolean, last: JSONObject? = null) {
+        val entry = JSONObject(card.toString()).put("title", title).put("poster", poster ?: JSONObject.NULL)
+        scope.launch {
+            runCatching { Lib.json = Core.obj("mark", "urls" to JSONArray(eps.map { it.getString("url") }), "seen" to seen, "card" to entry, "ep" to last.takeIf { !Incognito.on }) }
+                .onFailure { if (it is CancellationException) throw it; Toast.makeText(context, "บันทึกไม่ได้ ลองใหม่อีกครั้ง", Toast.LENGTH_SHORT).show() }
+        }
     }
 
     val down by produceState(false, source) { value = runCatching { Core.ask("isDown", "source" to source) == true }.getOrDefault(false) }
@@ -797,7 +898,7 @@ private fun DetailScreen(nav: Nav, card: JSONObject, from: String?) {
         item {
             Button({ (resume ?: track.firstOrNull())?.let(::play) }, Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp).height(56.dp), enabled = track.isNotEmpty()) {
                 Icon(Icons.Default.PlayArrow, null)
-                Text(if (resume != null) "ดูต่อ ${resume.getString("label")}" else "เริ่มดูตอนแรก", Modifier.padding(start = 8.dp), fontSize = 16.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text(if (resume != null) (if (watched(resume)) "ดูอีกครั้ง " else "ดูต่อ ") + resume.getString("label") else "เริ่มดูตอนแรก", Modifier.padding(start = 8.dp), fontSize = 16.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
         }
         item {
@@ -814,9 +915,12 @@ private fun DetailScreen(nav: Nav, card: JSONObject, from: String?) {
             }
         }
         item {
-            Row(Modifier.padding(horizontal = 16.dp, vertical = 4.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 4.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 SourcePicker(source, title) { nav.stack[nav.stack.lastIndex] = Route.Detail(it) }
-                if (Lib.has(url)) Chip("สถานะ", ListStatus.get(context, url), ListStatus.all) { ListStatus.set(context, url, it) }
+                if (Lib.has(url)) {
+                    Chip("สถานะ", ListStatus.get(context, url), ListStatus.all) { ListStatus.set(context, url, it) }
+                    GroupPicker(url)
+                }
             }
         }
         if (down) item {
@@ -841,7 +945,11 @@ private fun DetailScreen(nav: Nav, card: JSONObject, from: String?) {
                 LinearProgressIndicator(Modifier.fillMaxWidth())
                 Verify.note?.let { Text(it, color = Muted, fontSize = 12.sp, modifier = Modifier.padding(top = 6.dp)) }
             }
-            else Message(detail.value.exceptionOrNull()?.message ?: "", detail.retry)
+            else {
+                val why = detail.value.exceptionOrNull()?.message ?: ""
+                Message(why, detail.retry)
+                TextButton({ Report.send(context, listOf("เรื่อง" to title, "แหล่ง" to source, "หน้าเว็บ" to url), why) }, Modifier.fillMaxWidth()) { Text("รายงานปัญหา") }
+            }
         }
         if (hasBoth) item {
             Row(Modifier.padding(horizontal = 16.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -870,7 +978,7 @@ private fun DetailScreen(nav: Nav, card: JSONObject, from: String?) {
             val name = info?.str("title")
             val preview = info?.str("thumbnail")
             // watched to the end: dimmed
-            val seen = (Lib.fraction(epUrl) ?: 0f) >= 0.9f
+            val seen = watched(e)
             Column(Modifier.fillMaxWidth().padding(16.dp, 4.dp).appear(i).bounceClick { play(e) }.graphicsLayer { alpha = if (seen) 0.55f else 1f }
                 .clip(MaterialTheme.shapes.large).background(if (epUrl == last?.str("ep_url")) MaterialTheme.colorScheme.secondaryContainer else MaterialTheme.colorScheme.surfaceContainer)) {
                 Row(Modifier.fillMaxWidth().padding(10.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -885,6 +993,16 @@ private fun DetailScreen(nav: Nav, card: JSONObject, from: String?) {
                         name?.let { Text(it, color = Muted, fontSize = 12.sp, maxLines = 2, overflow = TextOverflow.Ellipsis) }
                         val facts = listOfNotNull(info?.optInt("length")?.takeIf { it > 0 }?.let { "$it นาที" }, if (seen) "ดูจบแล้ว" else null)
                         if (facts.isNotEmpty()) Text(facts.joinToString(" · "), color = Muted, fontSize = 12.sp)
+                    }
+                    Box {
+                        var menu by remember { mutableStateOf(false) }
+                        IconButton({ menu = true }) { Icon(Icons.Default.MoreVert, "ทำเครื่องหมาย ${e.getString("label")}", tint = Muted) }
+                        DropdownMenu(menu, { menu = false }) {
+                            val at = track.indexOf(e)
+                            DropdownMenuItem({ Text("ดูถึงตอนนี้แล้ว") }, { menu = false; mark(track.take(at + 1), true, e) })
+                            DropdownMenuItem({ Text(if (seen) "ยังไม่ได้ดูตอนนี้" else "ดูเฉพาะตอนนี้แล้ว") }, { menu = false; mark(listOf(e), !seen) })
+                            if (track.any(::watched)) DropdownMenuItem({ Text("ล้างเครื่องหมายทั้งเรื่อง") }, { menu = false; mark(track, false) })
+                        }
                     }
                 }
                 Lib.fraction(epUrl)?.let { f -> LinearProgressIndicator({ f }, Modifier.fillMaxWidth().height(3.dp)) }

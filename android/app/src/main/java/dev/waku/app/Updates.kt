@@ -1,8 +1,15 @@
 package dev.waku.app
 
+import android.Manifest
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
+import android.os.Build
+import android.os.SystemClock
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -19,6 +26,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.Request
@@ -54,7 +63,32 @@ object Updates {
     }
 
     /** Checks and remembers the answer; the dialog opens when there is a newer one. */
-    suspend fun run(context: Context): Release? = check(context).also { found = it; dismissed = false }
+    suspend fun run(context: Context): Release? = check(context).also { found = it; dismissed = false; notify(context, it) }
+
+    private var checkedAt = 0L
+
+    /** Every time the app comes to the front; coming back within ten minutes is not opening it again (GitHub allows 60 questions an hour). */
+    suspend fun onOpen(context: Context) {
+        val now = SystemClock.elapsedRealtime()
+        if (checkedAt > 0 && now - checkedAt < 10 * 60_000) return
+        run(context)
+        checkedAt = now
+    }
+
+    /** Stays in the notification shade after the dialog is dismissed; gone once the app is up to date. */
+    private fun notify(c: Context, release: Release?) {
+        val nm = c.getSystemService(NotificationManager::class.java)
+        if (release == null) return nm.cancel(ID)
+        if (Build.VERSION.SDK_INT >= 33 && ContextCompat.checkSelfPermission(c, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) return
+        nm.createNotificationChannel(NotificationChannel("updates", "อัปเดตแอป", NotificationManager.IMPORTANCE_DEFAULT))
+        val open = PendingIntent.getActivity(c, ID, Intent(Intent.ACTION_VIEW, Uri.parse(release.url)), PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
+        nm.notify(
+            ID,
+            NotificationCompat.Builder(c, "updates").setSmallIcon(android.R.drawable.stat_sys_download_done).setContentTitle("Waku ${release.version} มาแล้ว")
+                .setContentText("แตะเพื่อดาวน์โหลด (คุณใช้ ${current(c)})").setContentIntent(open).setAutoCancel(true).setOnlyAlertOnce(true).build(),
+        )
+    }
+    private const val ID = 1
 
     /** "0.10.0" > "0.9.1"; anything after a "-" is ignored. */
     fun newer(a: String, b: String): Boolean {
@@ -71,7 +105,7 @@ object Updates {
 @Composable
 fun UpdateDialog() {
     val release = Updates.found ?: return
-    if (Updates.dismissed) return
+    if (Updates.dismissed || Pip.active) return // not over a playing video: it shows when the player closes
     val context = LocalContext.current
     AlertDialog(
         onDismissRequest = { Updates.dismissed = true },

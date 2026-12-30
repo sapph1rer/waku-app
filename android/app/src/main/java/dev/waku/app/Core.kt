@@ -47,5 +47,6 @@ class App : Application(), SingletonImageLoader.Factory {
         System.loadLibrary("waku_android")
         Core.init(filesDir.absolutePath, WebBrowser(this))
         DataCache.init(this)
+        Incognito.load(this)
     }
 }

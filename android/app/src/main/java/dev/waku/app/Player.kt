@@ -75,6 +75,7 @@ fun PlayerScreen(nav: Nav, route: Route.Play) {
     val episode = route.episodes[index]
     var status by remember { mutableStateOf<String?>("กำลังเตรียม…") }
     var failed by remember { mutableStateOf(false) }
+    var cause by remember { mutableStateOf("") } // the raw error of the last try, for a report
     var servers by remember { mutableStateOf<List<JSONObject>>(emptyList()) }
     var server by remember { mutableStateOf<JSONObject?>(null) }
     var links by remember { mutableStateOf<List<JSONObject>>(emptyList()) }
@@ -99,7 +100,7 @@ fun PlayerScreen(nav: Nav, route: Route.Play) {
     var slept by remember { mutableStateOf(false) } // it ran out while an episode was opening
 
     fun save(ended: Boolean = false) {
-        if (status != null) return // still opening: the player holds the previous episode's position
+        if (Incognito.on || status != null) return // still opening: the player holds the previous episode's position
         val dur = player.duration
         val pos = player.currentPosition
         if (dur <= 0 || pos <= 0) return
@@ -186,6 +187,7 @@ fun PlayerScreen(nav: Nav, route: Route.Play) {
         val ep = route.episodes[index]
         val source = detail.getString("source")
         failed = false
+        cause = ""
         if (position < 0) position = runCatching { ((Core.ask("resume", "url" to ep.getString("url")) as Number).toDouble() * 1000).toLong() }.getOrDefault(0)
         var lastError = ""
         var recorded = false
@@ -228,7 +230,7 @@ fun PlayerScreen(nav: Nav, route: Route.Play) {
                 if (!recorded) {
                     recorded = true
                     val card = JSONObject().put("source", source).put("url", detail.getString("url")).put("title", detail.getString("title")).put("poster", detail.opt("poster") ?: JSONObject.NULL)
-                    runCatching { Core.ask("watched", "card" to card, "ep" to ep); Lib.refresh() }
+                    if (!Incognito.on) runCatching { Core.ask("watched", "card" to card, "ep" to ep); Lib.refresh() }
                 }
                 if (event != "ended") event = engine.watch()
                 if (event == "ended") return true
@@ -283,6 +285,7 @@ fun PlayerScreen(nav: Nav, route: Route.Play) {
         }
         if (!done) {
             failed = true
+            cause = lastError
             status = "หาลิงก์ที่เล่นได้ไม่เจอ\n${friendly(lastError.lineSequence().first())}\nลองเปลี่ยนเซิร์ฟเวอร์ที่ปุ่มบนขวา หรือกดลองใหม่"
         } else {
             save(ended = true)
@@ -325,6 +328,15 @@ fun PlayerScreen(nav: Nav, route: Route.Play) {
     LaunchedEffect(controls, playing, scrubbing, menus, touched) {
         if (controls && playing && !scrubbing && menus == 0) { delay(3500); controls = false }
     }
+
+    fun report() = Report.send(
+        context,
+        listOf(
+            "เรื่อง" to detail.getString("title"), "ตอน" to episode.getString("label"), "แหล่ง" to detail.getString("source"),
+            "เซิร์ฟเวอร์" to server?.let { "${it.getString("source")} · ${it.getString("server")}" }, "หน้าเว็บ" to episode.getString("url"),
+        ),
+        cause, if (engine.diag.source == "") "" else engine.diag.text(player), // empty until a link was tried
+    )
 
     fun jump(seconds: Int) {
         if (status != null) return
@@ -375,6 +387,7 @@ fun PlayerScreen(nav: Nav, route: Route.Play) {
                     TextButton({ Verify.retry(); retry(null, null) }) { Text("ลองใหม่") }
                     if (index + 1 < route.episodes.size) TextButton({ go(index + 1) }) { Text("ตอนถัดไป") }
                     TextButton({ info = true }) { Text("รายละเอียด") }
+                    TextButton(::report) { Text("รายงานปัญหา") }
                 }
             }
         }
@@ -412,7 +425,7 @@ fun PlayerScreen(nav: Nav, route: Route.Play) {
             )
         }
 
-        if (info) InfoDialog(engine) { info = false }
+        if (info) InfoDialog(engine, ::report) { info = false }
 
         AnimatedVisibility(
             skip != null && !Pip.inPip, Modifier.align(Alignment.BottomEnd).padding(end = 32.dp, bottom = 88.dp),
@@ -430,7 +443,7 @@ fun PlayerScreen(nav: Nav, route: Route.Play) {
 
 /** What the player knows about the link; can be copied into a bug report. */
 @Composable
-private fun InfoDialog(engine: Engine, close: () -> Unit) {
+private fun InfoDialog(engine: Engine, report: () -> Unit, close: () -> Unit) {
     val clipboard = LocalContext.current.getSystemService(ClipboardManager::class.java)
     var text by remember { mutableStateOf("") }
     LaunchedEffect(Unit) { while (true) { text = engine.diag.text(engine.player); delay(1000) } }
@@ -438,7 +451,10 @@ private fun InfoDialog(engine: Engine, close: () -> Unit) {
         close, title = { Text("ข้อมูลการเล่น") },
         text = { Text(text, fontFamily = FontFamily.Monospace, fontSize = 12.sp, modifier = Modifier.verticalScroll(rememberScrollState())) },
         confirmButton = { TextButton({ clipboard.setPrimaryClip(ClipData.newPlainText("Waku", text)); close() }) { Text("คัดลอก") } },
-        dismissButton = { TextButton(close) { Text("ปิด") } },
+        dismissButton = {
+            TextButton({ close(); report() }) { Text("รายงานปัญหา") }
+            TextButton(close) { Text("ปิด") }
+        },
     )
 }
 

@@ -17,7 +17,7 @@
 # ถ้าเลขใหม่กว่าในเครื่องจะอัปเดตให้เอง (ถ้าไม่ได้แก้ไฟล์เอง) → แก้กฎแล้ว "เพิ่มเลข" ทุกครั้งก่อน push
 # ─────────────────────────────────────────────────────────────────────────────
 
-revision = 9
+revision = 10
 
 # aliases: ชื่อที่คนไทยพิมพ์ค้น → ชื่อที่เว็บใช้ (แถวละเรื่อง ชื่อไหนก็ค้นเจอทั้งแถว) อัปเดตผ่าน revision เหมือนกฎอื่น
 aliases = [
@@ -146,7 +146,7 @@ id = "fairy"
 name = "FairyAnime"
 base = "https://fairyanime.net"
 enabled = true
-note = "heuristic — markup not verified yet"
+note = "only its newer videos play: most of its older storage is gone — checked 30 Dec 2026 (14 of 42 videos)"
 latest_paths = ["/"]
 search_path = "" # its search is a form POST (older versions of the app filter the front page instead)
 search_post = "/query/ query"
@@ -205,3 +205,20 @@ search_path = "/?s={q}"
 series_path = '^/\d+(/[^/]+)?/?$'
 episode_path = '^/play/[^/]+/'
 title_strip = '\s*(ตอนที่|ซับไทย|พากย์ไทย|EP\.?\s*\d).*$'
+
+# ─────────────────────────────────────────────────────────────────────────────
+# แหล่งที่ใช้กฎใหม่ (adult_marker) — แอปรุ่นเก่ากว่า 0.6.0 ไม่รู้จักกฎนี้จึงข้ามรายการนี้ไปทั้งหมด
+#   adult_marker : ข้อความที่มีเฉพาะในหน้าเรื่อง 18+ ของเว็บทั่วไป → เรื่องนั้นจะไม่ถูกแสดง
+# ─────────────────────────────────────────────────────────────────────────────
+
+[[source_v2]]
+id = "masterx"
+name = "Anime-Masterx"
+base = "https://www.anime-masterx.com"
+enabled = true
+note = "own site engine — series /<slug>/, episodes /<slug>-ep-<n>/, players /embed/<id>&multi=link<n> (ok.ru + its own) — verified 30 Dec 2026"
+latest_paths = ["/"]
+search_path = "/search/function.php?getData={q}"
+title_selector = "h1.panel-title"
+adult_marker = '/category/h-anime/">H-Anime</a> |'
+title_strip = '\s*(ตอนที่|EP\.?\s*\d|Ep\.?\s*\d|ซับไทย|พากย์ไทย|ยังไม่จบ|จบแล้ว).*$'

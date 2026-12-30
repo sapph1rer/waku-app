@@ -229,6 +229,8 @@ pub fn decode_playlist_head(body: &[u8]) -> bool {
 
 /// Walk an embed page down to the video. `fetch` loads a page (plain HTTP, or through the browser helper for
 /// Cloudflare-protected pages).
+///
+/// An answer without `urls` means the video is known to be gone or unplayable: nothing else needs to try this page.
 pub fn find_media(http: &Http, url: &str, referer: &str, tr: &Trace) -> Option<Media> {
     let mut seen = HashSet::new();
     walk(http, url, referer, 5, &mut seen, false, tr)
@@ -240,36 +242,78 @@ fn ctx_for(page: &str) -> (String, Vec<String>) {
     (o, vec![format!("Origin: {origin}")])
 }
 
-/// FairyAnime's main player (`anime.tonytonychopper.net/v2/<id>`): the page script (several layers of packers)
-/// only sets `hls = "…/file2/<id>/"`; the playlists there answer only requests that look like the player's own
-/// XHR (Referer = the player page, Origin, `Sec-Fetch-*` of a same-origin fetch) and say `null` otherwise. The
-/// segments (TS, named `.webp`) are on another host and open without any of that.
-fn tonytonychopper(http: &Http, url: &str, tr: &Trace) -> Option<Media> {
-    let rest = url.split_once("://anime.tonytonychopper.net/v2/")?.1;
+/// The player FairyAnime (`anime.tonytonychopper.net/v2/<id>`) and Anime-Masterx (`stream.animexd-master.xyz/v/<id>`)
+/// share: the page script (several layers of packers) only sets `hls = "…/file2/<id>/"` (`file` on the second); the
+/// playlists there answer only requests that look like the player's own XHR (Referer = the player page, Origin,
+/// `Sec-Fetch-*` of a same-origin fetch) and say `null` otherwise. The segments (TS, named `.webp`) are on another
+/// host and open without any of that. No `urls` in the answer: the video itself is gone.
+fn packed_player(http: &Http, url: &str, tr: &Trace) -> Option<Media> {
+    let (site, dir, file, rest) = [
+        ("https://anime.tonytonychopper.net", "v2", "file2"),
+        ("https://stream.animexd-master.xyz", "frame", "file"),
+        ("https://stream.animexd-master.xyz", "v2", "file"),
+        ("https://stream.animexd-master.xyz", "v", "file"),
+    ]
+    .iter()
+    .find_map(|(site, dir, file)| Some((*site, *dir, *file, url.strip_prefix(&format!("{site}/{dir}/"))?)))?;
     let id: String = rest.chars().take_while(|c| c.is_ascii_alphanumeric()).collect();
     if id.is_empty() {
         return None;
     }
-    let page = format!("https://anime.tonytonychopper.net/v2/{id}");
-    let headers: Vec<String> = ["Origin: https://anime.tonytonychopper.net", "Sec-Fetch-Site: same-origin", "Sec-Fetch-Mode: cors", "Sec-Fetch-Dest: empty"].iter().map(|s| s.to_string()).collect();
-    let master = format!("https://anime.tonytonychopper.net/file2/{id}/");
+    let page = format!("{site}/{dir}/{id}");
+    let headers: Vec<String> = vec![format!("Origin: {site}"), "Sec-Fetch-Site: same-origin".into(), "Sec-Fetch-Mode: cors".into(), "Sec-Fetch-Dest: empty".into()];
+    let master = format!("{site}/{file}/{id}/");
     let body = http.peek(&master, &page, &headers, 8192).ok().map(|(_, _, b)| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
     if !body.trim_start().starts_with("#EXTM3U") {
-        tr.log(format!("    tonytonychopper {id}: no playlist ({})", truncate(body.trim(), 40)));
+        tr.log(format!("    {site} {id}: no playlist ({})", truncate(body.trim(), 40)));
         return None;
     }
     // some videos list a quality whose playlist is empty (the site then falls back to its backup player)
     let variant = body.lines().map(str::trim).find(|l| l.starts_with("http"));
     if let Some(v) = variant {
-        let ok = http.peek(v, &page, &headers, 2048).ok().is_some_and(|(_, _, b)| String::from_utf8_lossy(&b).trim_start().starts_with("#EXTM3U"));
-        if !ok {
-            tr.log(format!("    tonytonychopper {id}: the video playlist is empty"));
+        let list = http.peek(v, &page, &headers, 4096).ok().map(|(_, _, b)| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
+        if !list.trim_start().starts_with("#EXTM3U") {
+            tr.log(format!("    {site} {id}: the video playlist is empty"));
             return None;
+        }
+        // most of its storage hosts are gone while their playlists still answer: ask for the first segment now,
+        // so that the next server or site gets its turn without the player waiting for this one
+        if let Some(seg) = list.lines().map(str::trim).find(|l| l.starts_with("http"))
+            && !http.peek(seg, &page, &[], 1).is_ok_and(|(st, _, _)| (200..300).contains(&st))
+        {
+            tr.log(format!("    {site} {id}: its storage is gone ({})", origin_of(seg)));
+            return Some(Media { urls: vec![], page, headers });
         }
     }
     let height = body.lines().find_map(|l| l.split("RESOLUTION=").nth(1)).and_then(|r| r.split(['x', ',']).nth(1)).and_then(|h| h.trim().parse().ok());
-    tr.log(format!("    tonytonychopper {id}: HLS {height:?}"));
+    tr.log(format!("    {site} {id}: HLS {height:?}"));
     Some(Media { urls: vec![MediaUrl { url: master, height, hls: true }], page, headers })
+}
+
+/// ok.ru's embed page carries its own playlist address, so its videos also play where there is no yt-dlp (Android).
+/// The address only answers the IP and kind of browser that opened the page.
+fn okru(http: &Http, url: &str, referer: &str, tr: &Trace) -> Option<Media> {
+    if !url.contains("://ok.ru/videoembed/") {
+        return None;
+    }
+    let hls = http.get(url, Some(referer)).ok().as_deref().and_then(okru_playlist);
+    tr.log(format!("    ok.ru: {}", if hls.is_some() { "HLS" } else { "no playlist (removed or blocked)" }));
+    let (page, headers) = ctx_for(url);
+    Some(Media { urls: vec![MediaUrl { url: hls?, height: None, hls: true }], page, headers })
+}
+
+fn okru_playlist(html: &str) -> Option<String> {
+    let doc = scraper::Html::parse_document(html);
+    let options = doc.select(&scraper::Selector::parse("[data-options]").ok()?).find_map(|e| {
+        let v: serde_json::Value = serde_json::from_str(e.value().attr("data-options")?).ok()?;
+        v.get("flashvars").is_some().then_some(v)
+    })?;
+    // an object, or the same as a string
+    let mut meta = options["flashvars"]["metadata"].clone();
+    if let Some(s) = meta.as_str() {
+        meta = serde_json::from_str(s).ok()?;
+    }
+    ["hlsManifestUrl", "ondemandHls"].iter().find_map(|k| meta[*k].as_str()).filter(|u| u.starts_with("https://")).map(String::from)
 }
 
 fn walk(http: &Http, url: &str, referer: &str, depth: u8, seen: &mut HashSet<String>, xhr: bool, tr: &Trace) -> Option<Media> {
@@ -277,12 +321,20 @@ fn walk(http: &Http, url: &str, referer: &str, depth: u8, seen: &mut HashSet<Str
         let (_, headers) = ctx_for(referer);
         return Some(Media { urls: vec![MediaUrl { url: url.into(), height: height_of(url), hls }], page: referer.into(), headers });
     }
+    // its video comes as signed chunks no player of ours can read, also not through the hidden browser
+    if url.contains("://abysscdn.com/") {
+        tr.log("    abyss: cannot be played");
+        return Some(Media { urls: vec![], page: url.into(), headers: vec![] });
+    }
+    if let Some(m) = okru(http, url, referer, tr) {
+        return Some(m);
+    }
     if depth == 0 || ytdlp_host(url) || !seen.insert(url.split('#').next().unwrap_or(url).to_string()) {
         return None;
     }
-    // streaming.aki.today: `playback/f/<id>/` only builds its iframe with script, the page it points at is `playback/v/<id>/`
+    // streaming.aki.today and fairyanime's copy of it: `playback/f/<id>/` only builds its iframe with script, the page it points at is `playback/v/<id>/`
     if let Some((host, id)) = url.split_once("/playback/f/").map(|(h, r)| (h, r.trim_end_matches('/')))
-        && host.ends_with("streaming.aki.today")
+        && (host.ends_with("streaming.aki.today") || host.ends_with("streaming.tonytonychopper.com"))
         && !id.is_empty()
     {
         return walk(http, &format!("{host}/playback/v/{id}/"), referer, depth, seen, xhr, tr);
@@ -291,7 +343,7 @@ fn walk(http: &Http, url: &str, referer: &str, depth: u8, seen: &mut HashSet<Str
     if let Some((local, height)) = crate::gated::resolve(http, url, referer, &|s| tr.log(s)) {
         return Some(Media { urls: vec![MediaUrl { url: local, height, hls: true }], page: url.into(), headers: vec![] });
     }
-    if let Some(m) = tonytonychopper(http, url, tr) {
+    if let Some(m) = packed_player(http, url, tr) {
         return Some(m);
     }
     // `$.ajax` loaders answer only to XHR requests (anifume returns an empty body otherwise)
@@ -308,7 +360,7 @@ fn walk(http: &Http, url: &str, referer: &str, depth: u8, seen: &mut HashSet<Str
         Ok(h) => h,
         Err(e) => {
             tr.log(format!("    failed: {e:#}"));
-            return None;
+            return e.to_string().contains("HTTP 404").then(|| Media { urls: vec![], page: url.into(), headers: vec![] });
         }
     };
     let mut txt = normalize(&html);
@@ -379,17 +431,21 @@ fn walk(http: &Http, url: &str, referer: &str, depth: u8, seen: &mut HashSet<Str
             .filter(|(_, k)| k.as_deref().is_some_and(|k| ["src", "embed_url", "embed", "iframe", "link", "player", "url"].contains(&k)))
             .map(|(u, _)| u.clone()),
     ) {
-        if !next.contains(&u) && u != url {
+        if !next.contains(&u) && u != url && !u.contains("/stats/?hit=") {
             next.push(u);
         }
     }
+    let (mut gone, mut unread) = (None, false);
     for u in next.into_iter().take(10) {
         let x = ajax.contains(&u);
-        if let Some(m) = walk(http, &u, url, depth - 1, seen, x, tr) {
-            return Some(m);
+        match walk(http, &u, url, depth - 1, seen, x, tr) {
+            Some(m) if m.urls.is_empty() => gone = Some(m), // dead end: the page's other players may still work
+            Some(m) => return Some(m),
+            None => unread = true,
         }
     }
-    None
+    // only when every way led to a dead end; one that could not be read is worth a try in the browser
+    gone.filter(|_| !unread)
 }
 
 #[cfg(test)]
@@ -424,6 +480,15 @@ mod tests {
         let n = normalize(inertia);
         let f = field_urls(&n, "https://animemami.xyz/v/1");
         assert_eq!(f[0].0, "https://cdn2.m.com/hls/abc==.txt");
+    }
+
+    #[test]
+    fn okru_embed() {
+        let page = |meta: &str| format!(r#"<div data-options="{{}}"></div><div data-options="{{&quot;flashvars&quot;:{{&quot;metadata&quot;:{meta}}}}}"></div>"#);
+        let want = Some("https://ok6-9.vkuser.net/expires/1/type/2".to_string());
+        assert_eq!(okru_playlist(&page(r#"{&quot;ondemandHls&quot;:&quot;https://ok6-9.vkuser.net/expires/1/type/2&quot;}"#)), want);
+        assert_eq!(okru_playlist(&page(r#"&quot;{\&quot;hlsManifestUrl\&quot;:\&quot;https://ok6-9.vkuser.net/expires/1/type/2\&quot;}&quot;"#)), want);
+        assert_eq!(okru_playlist("<div>video removed</div>"), None);
     }
 
     #[test]

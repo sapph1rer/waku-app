@@ -41,6 +41,8 @@ pub struct SiteProfile {
     pub ignore_paths: Vec<String>,
     /// 18+ (hentai): loaded only when "Adult sources" is on in Settings.
     pub adult: bool,
+    /// Text that only the site's 18+ pages contain: for a general site that also lists some. Those shows are left out.
+    pub adult_marker: String,
 }
 
 impl Default for SiteProfile {
@@ -66,6 +68,7 @@ impl Default for SiteProfile {
             sitemap_index: false,
             ignore_paths: Vec::new(),
             adult: false,
+            adult_marker: String::new(),
         }
     }
 }
@@ -77,6 +80,9 @@ pub struct SourcesFile {
     pub revision: u32,
     #[serde(default)]
     pub source: Vec<SiteProfile>,
+    /// sources that need rules older versions of the app do not know (`adult_marker`); those versions skip this list
+    #[serde(default)]
+    pub source_v2: Vec<SiteProfile>,
     /// names of the same show, one row each: what people type (Thai) and what the sites list it under
     #[serde(default)]
     pub aliases: Vec<Vec<String>>,
@@ -182,7 +188,7 @@ pub fn apply_sources(text: &str, backup: bool) -> Result<Option<PathBuf>> {
 pub fn parse_sources(text: &str) -> Result<Vec<SiteProfile>> {
     let f: SourcesFile = toml::from_str(text).context("sources.toml: invalid TOML")?;
     let mut out = Vec::new();
-    for mut p in f.source {
+    for mut p in f.source.into_iter().chain(f.source_v2) {
         p.base = p.base.trim_end_matches('/').to_string();
         if p.id.is_empty() || p.base.is_empty() {
             continue;
@@ -192,6 +198,7 @@ pub fn parse_sources(text: &str) -> Result<Vec<SiteProfile>> {
         }
         out.push(p);
     }
+    out.sort_by_key(|p| p.adult); // 18+ last
     Ok(out)
 }
 
@@ -270,7 +277,7 @@ mod tests {
 
     #[test]
     fn revisions() {
-        assert_eq!(sources_revision(DEFAULT_SOURCES), 9);
+        assert_eq!(sources_revision(DEFAULT_SOURCES), 10);
         assert_eq!(sources_revision("[[source]]\nid='x'\nbase='https://x'"), 0);
         assert_eq!(text_hash("a\r\nb"), text_hash("a\nb"), "line endings do not count as an edit");
         assert!(sources_url("sapph1rer/waku-app/").ends_with("/sapph1rer/waku-app/main/crates/waku-core/sources.default.toml"));
@@ -279,7 +286,11 @@ mod tests {
     #[test]
     fn defaults_parse() {
         let v = parse_sources(DEFAULT_SOURCES).unwrap();
-        assert_eq!(v.len(), 9);
+        assert_eq!(v.len(), 10);
+        // versions without `adult_marker` must not see this one: it lists 18+ shows too
+        let old = toml::from_str::<SourcesFile>(DEFAULT_SOURCES).unwrap();
+        assert!(old.source.iter().all(|p| p.adult_marker.is_empty()));
+        assert_eq!(old.source_v2.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(), ["masterx"]);
         assert_eq!(v[0].id, "waku");
         // the 18+ ones are marked (they load only when turned on)
         assert_eq!(v.iter().filter(|p| p.adult).map(|p| p.id.as_str()).collect::<Vec<_>>(), ["akih", "alphahen", "animeh"]);

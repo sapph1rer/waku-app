@@ -47,6 +47,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil3.compose.AsyncImage
+import org.json.JSONArray
+import org.json.JSONObject
 import coil3.network.NetworkHeaders
 import coil3.network.httpHeaders
 import coil3.request.ImageRequest
@@ -171,8 +173,17 @@ fun Empty(icon: ImageVector, title: String, text: String, action: String? = null
 object SearchHistory {
     private fun prefs(c: Context) = c.getSharedPreferences("waku", Context.MODE_PRIVATE)
     fun all(c: Context): List<String> = prefs(c).getString("search_history", "")!!.split('\n').filter { it.isNotBlank() }
-    fun add(c: Context, q: String) = prefs(c).edit().putString("search_history", (listOf(q) + all(c).filter { !it.equals(q, true) }).take(12).joinToString("\n")).apply()
+    fun add(c: Context, q: String) = if (Incognito.on) Unit else prefs(c).edit().putString("search_history", (listOf(q) + all(c).filter { !it.equals(q, true) }).take(12).joinToString("\n")).apply()
     fun clear(c: Context) = prefs(c).edit().remove("search_history").apply()
+}
+
+/** While it is on, nothing about what is watched or searched is kept: no History, resume points or past searches. */
+object Incognito {
+    private fun prefs(c: Context) = c.getSharedPreferences("waku", Context.MODE_PRIVATE)
+    var on by mutableStateOf(false)
+        private set
+    fun load(c: Context) { on = prefs(c).getBoolean("incognito", false) }
+    fun set(c: Context, on: Boolean) { this.on = on; prefs(c).edit().putBoolean("incognito", on).apply() }
 }
 
 /** The sub / dub track picked last, for shows never watched before. */
@@ -197,10 +208,34 @@ object ListStatus {
     }
 }
 
+/** The user's own groups of My List shows, in the order they were made: {"name": [urls]}. A show can be in several. */
+object Groups {
+    private var changes by mutableIntStateOf(0) // recomposes whoever read a group
+    private fun prefs(c: Context) = c.getSharedPreferences("waku", Context.MODE_PRIVATE)
+    private fun all(c: Context) = JSONObject(prefs(c).getString("groups", null) ?: "{}")
+    private fun save(c: Context, o: JSONObject) { prefs(c).edit().putString("groups", o.toString()).apply(); changes++ }
+
+    fun names(c: Context): List<String> { changes; return all(c).keys().asSequence().toList() }
+    fun urls(c: Context, name: String): Set<String> { changes; return all(c).optJSONArray(name).strings().toSet() }
+    fun create(c: Context, name: String) { val o = all(c); if (!o.has(name)) save(c, o.put(name, JSONArray())) }
+    fun delete(c: Context, name: String) { val o = all(c); o.remove(name); save(c, o) }
+    fun put(c: Context, name: String, url: String, inside: Boolean) {
+        val urls = urls(c, name)
+        save(c, all(c).put(name, JSONArray(if (inside) urls + url else urls - url)))
+    }
+    /** Built again so that it keeps its place. */
+    fun rename(c: Context, from: String, to: String) {
+        val o = all(c)
+        save(c, JSONObject().apply { o.keys().forEach { put(if (it == from) to else it, o.getJSONArray(it)) } })
+    }
+}
+
 /** A raw error turned into what happened and what to do; anything not recognised is left as it is. */
 fun friendly(raw: String): String {
     val t = raw.lowercase()
     return when {
+        "no server could be resolved" in t -> "เซิร์ฟเวอร์ของตอนนี้ใช้ไม่ได้ทั้งหมด วิดีโออาจถูกลบไปแล้ว"
+        "is 18+ and" in t -> "เรื่องนี้เป็นเนื้อหา 18+ จึงไม่แสดงจากแหล่งนี้"
         "cf-cancelled" in t -> "ยังไม่ได้ยืนยัน Cloudflare ของเว็บนี้ กดลองใหม่เพื่อยืนยัน หรือเลือกแหล่งอื่น"
         "cf-timeout" in t || "cf-background" in t -> "การตรวจสอบ Cloudflare ยังไม่ผ่าน กดลองใหม่ หรือเลือกแหล่งอื่น"
         "unable to resolve" in t || "no address" in t || "dns" in t || "err_internet_disconnected" in t || "err_name_not_resolved" in t || "network is unreachable" in t -> "ไม่มีอินเทอร์เน็ต ตรวจสอบการเชื่อมต่อแล้วลองใหม่"
