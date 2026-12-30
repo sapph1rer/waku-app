@@ -8,7 +8,7 @@ use crate::profile::{SiteProfile, cache_dir};
 use crate::source::Source;
 use crate::stream::{self, Trace, find_variants, rank_of_embed, url_from_value};
 use crate::text::*;
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use regex::Regex;
 use scraper::{ElementRef, Html, Selector};
 use std::collections::HashSet;
@@ -792,6 +792,29 @@ impl WpSource {
         out
     }
 
+    /// anifume: `window.__PLAY__={"postId":…,"ep":{…}}`; the page's script asks `/api.php` for the links.
+    fn play_config_servers(&self, html: &str, page: &str) -> Result<Option<Vec<Server>>> {
+        let Some(cfg) = play_config(html) else { return Ok(None) };
+        let ep = &cfg["ep"];
+        if ep["type"] != "external" {
+            let link = ep["source"].as_str().and_then(|s| url_from_value(s, page)).ok_or_else(|| anyhow!("no video for this episode yet"))?;
+            return Ok(Some(vec![Server { name: "Main".into(), kind: ServerKind::Direct(link) }]));
+        }
+        let (Some(post), Some(id)) = (cfg["postId"].as_u64(), ep["id"].as_str()) else { return Ok(None) };
+        let id: String = url::form_urlencoded::byte_serialize(id.as_bytes()).collect();
+        let api = self.url(&format!("/api.php?action=get_stream&post_id={post}&ep_id={id}"));
+        let answer = self.http.get_with(&api, page, &["X-Requested-With: XMLHttpRequest".into()])?;
+        let list: Vec<Server> = stream_links(&answer)
+            .context("the site's stream answer has changed")?
+            .into_iter()
+            .filter_map(|(name, u)| Some(Server { name, kind: ServerKind::Direct(abs(page, &u)?) }))
+            .collect();
+        if list.is_empty() {
+            bail!("no video for this episode yet");
+        }
+        Ok(Some(list))
+    }
+
     fn servers_from_html(&self, html: &str, ep_url: &str) -> Vec<Server> {
         let doc = Html::parse_document(html);
         let mut out: Vec<Server> = Vec::new();
@@ -1174,10 +1197,14 @@ impl Source for WpSource {
         for path in &self.p.latest_paths {
             let mut u = self.url(path);
             if page > 1 {
-                if !u.ends_with('/') {
-                    u.push('/');
+                if !self.p.page_path.is_empty() {
+                    u = self.url(&self.p.page_path.replace("{n}", &page.to_string()));
+                } else {
+                    if !u.ends_with('/') {
+                        u.push('/');
+                    }
+                    u = format!("{u}page/{page}/");
                 }
-                u = format!("{u}page/{page}/");
             }
             match self.get(&u) {
                 Ok(html) => {
@@ -1202,8 +1229,15 @@ impl Source for WpSource {
         let mut cards: Vec<AnimeCard> = Vec::new();
         let mut ep_hits: Vec<String> = Vec::new();
         let mut remote_err = None;
-        let has_search = !self.p.search_path.is_empty();
-        if !has_search {
+        let has_search = !self.p.search_path.is_empty() && self.p.search_post.is_empty();
+        if let Some((path, field)) = self.p.search_post.split_once(' ') {
+            let u = self.url(path);
+            match self.http.post_form(&u, &format!("{}/", self.p.base), &[(field, q)]) {
+                Ok((200, html)) => cards = self.extract_cards(&html, &u, false),
+                Ok((st, _)) => remote_err = Some(anyhow!("POST {u} -> HTTP {st}")),
+                Err(e) => remote_err = Some(e),
+            }
+        } else if !has_search {
             cards = self.latest(1)?;
             cards.retain(|c| score(q, &c.title) >= 0.55);
         }
@@ -1362,6 +1396,9 @@ impl Source for WpSource {
             None => (episode_url, None),
         };
         let html = self.get(page)?;
+        if let Some(list) = self.play_config_servers(&html, page)? {
+            return Ok(list);
+        }
         let mut list = self.servers_from_html(&html, page);
         if let Some(i) = only {
             list = list.into_iter().nth(i).into_iter().collect();
@@ -1415,6 +1452,31 @@ impl Source for WpSource {
     }
 }
 
+fn play_config(html: &str) -> Option<serde_json::Value> {
+    let rest = html.split_once("window.__PLAY__=")?.1;
+    serde_json::Deserializer::from_str(rest).into_iter().next()?.ok()
+}
+
+/// anifume's `get_stream` answer: (server name, link), best first. The JSON comes masked with a key sent next to it.
+fn stream_links(answer: &str) -> Option<Vec<(String, String)>> {
+    let v: serde_json::Value = serde_json::from_str(answer).ok()?;
+    let b = |k: &str| v[k].as_str().and_then(crate::stream::b64_decode);
+    let bundle = match (b("k"), b("d")) {
+        (Some(k), Some(d)) if !k.is_empty() => {
+            let plain: Vec<u8> = d.iter().enumerate().map(|(i, x)| x ^ k[i % k.len()]).collect();
+            serde_json::from_slice(&plain).ok()?
+        }
+        _ => v,
+    };
+    let mut out = Vec::new();
+    for (node, q, name) in [("primary", "q720", "หลัก 720p"), ("backup", "q720", "สำรอง 720p"), ("primary", "q360", "หลัก 360p")] {
+        if let Some(u) = bundle[node][q].as_str().filter(|u| !u.trim().is_empty()) {
+            out.push((name.to_string(), u.trim().to_string()));
+        }
+    }
+    bundle.get("primary").is_some().then_some(out)
+}
+
 /// A page's own title (`h1`, else `og:title`) and `og:image`.
 fn head_of(html: &str, url: &str) -> (Option<String>, Option<String>) {
     let doc = Html::parse_document(html);
@@ -1451,6 +1513,15 @@ mod tests {
       </ul>
       <a href="https://anime-waku.com/anime/other-show/"><img src="x.jpg" alt="Other"></a>
     </body></html>"#;
+
+    #[test]
+    fn anifume_player_config() {
+        let cfg = play_config(r#"<script>window.__PLAY__={"postId":41736,"ep":{"id":"ep_41736_1","type":"external"}};</script>"#).unwrap();
+        assert_eq!(cfg["ep"]["id"], "ep_41736_1");
+        let links = stream_links(r#"{"ok":true,"k":"a2V5","d":"EEcWAEdDHxcMDklbGxcQBgQLEkdDEEcIXFdJSV9bAxENGxZDREoYRFRXBhVNSUlbGlZPW0dDSUcER0cbCgYSHhVbUR5bGlJLW0dDSQ0NHxUKUUpWCUpIRQgJX0cEFg"}"#).unwrap();
+        assert_eq!(links.iter().map(|x| x.1.as_str()).collect::<Vec<_>>(), ["https://a/1.mp4", "https://b/1.mp4"]);
+        assert!(stream_links(r#"{"ok":false,"error":"x"}"#).is_none());
+    }
 
     #[test]
     fn dub_is_a_word_not_letters() {
@@ -1517,14 +1588,14 @@ mod tests {
 
     #[test]
     fn heuristic_cards_and_single_page_players() {
-        let s = src("anifume");
+        let s = src("fairy");
         let home = r#"<div class="grid">
-            <article><a href="https://anifume.com/kaiju-no-8/"><img data-src="https://anifume.com/i/k8.jpg"></a><h2><a href="https://anifume.com/kaiju-no-8/">Kaiju No. 8 ซับไทย</a></h2><span class="epx">EP 12</span></article>
-            <article><a href="https://anifume.com/dandadan/"><img src="https://anifume.com/i/dd.jpg" alt="Dandadan"></a></article>
-            <a href="https://anifume.com/category/action/">Action</a>
-            <a href="https://anifume.com/contact/"><img src="c.png"></a>
+            <article><a href="https://fairyanime.net/kaiju-no-8/"><img data-src="https://fairyanime.net/i/k8.jpg"></a><h2><a href="https://fairyanime.net/kaiju-no-8/">Kaiju No. 8 ซับไทย</a></h2><span class="epx">EP 12</span></article>
+            <article><a href="https://fairyanime.net/dandadan/"><img src="https://fairyanime.net/i/dd.jpg" alt="Dandadan"></a></article>
+            <a href="https://fairyanime.net/category/action/">Action</a>
+            <a href="https://fairyanime.net/contact/"><img src="c.png"></a>
           </div>"#;
-        let cards = s.extract_cards(home, "https://anifume.com/", false);
+        let cards = s.extract_cards(home, "https://fairyanime.net/", false);
         let titles: Vec<&str> = cards.iter().map(|c| c.title.as_str()).collect();
         assert_eq!(titles, vec!["Kaiju No. 8", "Dandadan"]);
         assert_eq!(cards[0].badge.as_deref(), Some("EP 12"));
@@ -1532,9 +1603,9 @@ mod tests {
         let page = r#"<h1>Show</h1><select id="eps">
             <option value="https://host.com/e/1">ตอนที่ 1</option>
             <option value="PGlmcmFtZSBzcmM9Imh0dHBzOi8vaG9zdC5jb20vZS8yIj4=">ตอนที่ 2</option></select>"#;
-        let d = s.parse_detail(page, "https://anifume.com/show/");
+        let d = s.parse_detail(page, "https://fairyanime.net/show/");
         assert_eq!(d.episodes.len(), 2);
-        assert_eq!(d.episodes[1].url, "https://anifume.com/show/#wk-player=1");
+        assert_eq!(d.episodes[1].url, "https://fairyanime.net/show/#wk-player=1");
     }
 
     #[test]

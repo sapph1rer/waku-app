@@ -173,6 +173,59 @@ impl SourceManager {
         crate::srcstats::timed(id, "search", || s.search(q))
     }
 
+    /// Search one source by each of a show's names until one finds it properly.
+    pub fn search_names(&self, id: &str, names: &[String]) -> Result<Vec<AnimeCard>> {
+        let mut out: Vec<AnimeCard> = Vec::new();
+        let mut err = None;
+        for q in names.iter().take(5) {
+            match self.search(id, q) {
+                Ok(cards) => {
+                    let hit = cards.iter().any(|c| crate::text::score(q, &c.title) >= 0.85);
+                    for c in cards {
+                        if !out.iter().any(|x| x.url == c.url) {
+                            out.push(c);
+                        }
+                    }
+                    if hit {
+                        break;
+                    }
+                }
+                // a site that is down stays down for the next name
+                Err(e) => {
+                    err = Some(e);
+                    break;
+                }
+            }
+        }
+        match err {
+            Some(e) if out.is_empty() => Err(e),
+            _ => Ok(out),
+        }
+    }
+
+    /// Other names of what was asked for: from titles already found, then AniList (only when it is clearly the same show).
+    pub fn other_names(&self, query: &str, titles: &[String]) -> Vec<String> {
+        let file = std::fs::read_to_string(crate::profile::sources_path()).unwrap_or_default();
+        let mut names = crate::profile::known_names(&crate::profile::aliases(&file), query);
+        let known = !names.is_empty();
+        names.extend(titles.iter().map(|t| crate::text::latin_part(t)));
+        let meta = if known { Vec::new() } else { crate::meta::anilist::search(&self.http, query).unwrap_or_default() };
+        if let Some(m) = meta.iter().find(|m| m.all_titles().iter().any(|t| crate::text::score(query, t) >= 0.6)) {
+            for t in [&m.title_romaji, &m.title_english].into_iter().flatten() {
+                names.push(crate::text::latin_part(t));
+            }
+        }
+        let mut out: Vec<String> = Vec::new();
+        for n in names {
+            let k = crate::text::norm(&n);
+            if n.len() >= 3 && k != crate::text::norm(query) && !out.iter().any(|x| crate::text::norm(x) == k) {
+                out.push(n);
+            }
+        }
+        out.truncate(4);
+        out
+    }
+
     /// Search every source at once: (source id, result).
     pub fn search_all(&self, q: &str) -> Vec<(String, Result<Vec<AnimeCard>, String>)> {
         par_map(&self.sources, 8, |s| {

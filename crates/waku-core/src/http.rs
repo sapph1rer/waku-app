@@ -33,10 +33,47 @@ pub trait Browser: Send + Sync {
     fn cookies(&self, _url: &str) -> Result<(String, String)> {
         bail!("not supported")
     }
+    /// When the clearance cookie for `url` ends (unix seconds), where the browser can tell.
+    fn cookie_expiry(&self, _url: &str) -> Option<u64> {
+        None
+    }
 }
 
-/// Cloudflare clearance taken over from the browser helper, per host: (Cookie header, User-Agent).
-static CF_PASS: std::sync::Mutex<Vec<(String, String, String)>> = std::sync::Mutex::new(Vec::new());
+/// What a host accepted from the browser: its cookies count only together with the User-Agent, and only there.
+#[derive(Clone)]
+struct Session {
+    host: String,
+    cookie: String,
+    ua: String,
+    /// unix seconds
+    until: u64,
+}
+
+static CF_PASS: std::sync::Mutex<Vec<Session>> = std::sync::Mutex::new(Vec::new());
+/// Off where the browser keeps its own cookies between runs (Android): then nothing is written in plain text.
+static ON_DISK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+pub fn keep_sessions_in_memory() {
+    ON_DISK.store(false, std::sync::atomic::Ordering::Relaxed);
+    let _ = std::fs::remove_file(cf_disk_path());
+}
+
+/// Forget every session (the person cleared their data).
+pub fn clear_sessions() {
+    if let Ok(mut v) = CF_PASS.lock() {
+        v.clear();
+    }
+    let _ = std::fs::remove_file(cf_disk_path());
+}
+
+/// The session of this URL's own host, never another's: (Cookie header, User-Agent).
+pub fn session_for(url: &str) -> Option<(String, String)> {
+    cf_pass(url)
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
 
 /// Timing notes for slow requests (`WAKU_HTTP_LOG=<file>`).
 pub fn note(msg: &str) {
@@ -52,12 +89,13 @@ pub fn note(msg: &str) {
 fn cf_pass(url: &str) -> Option<(String, String)> {
     load_cf_disk();
     let h = host_of(url);
-    CF_PASS.lock().ok()?.iter().find(|x| x.0 == h).map(|x| (x.1.clone(), x.2.clone()))
+    let now = unix_now();
+    CF_PASS.lock().ok()?.iter().find(|x| x.host == h && x.until > now).map(|x| (x.cookie.clone(), x.ua.clone()))
 }
 
 /// Cloudflare passes survive a restart: `<cache>/cf_pass.json` holds each host's clearance cookie + the
 /// browser's User-Agent (the cookie is bound to both), so the first pages after starting the app do not wait
-/// for the browser helper. Passes older than a day are dropped; a refused one falls back to the browser.
+/// for the browser helper. A pass ends with its cookie, after a day at most; a refused one falls back to the browser.
 fn cf_disk_path() -> std::path::PathBuf {
     crate::profile::cache_dir().join("cf_pass.json")
 }
@@ -65,15 +103,18 @@ fn cf_disk_path() -> std::path::PathBuf {
 fn load_cf_disk() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
+        if !ON_DISK.load(std::sync::atomic::Ordering::Relaxed) {
+            return;
+        }
         let Ok(t) = std::fs::read_to_string(cf_disk_path()) else { return };
         let Ok(v) = serde_json::from_str::<serde_json::Value>(&t) else { return };
-        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+        let now = unix_now();
         let mut n = 0;
         for e in v.as_array().into_iter().flatten() {
             let s = |k: &str| e.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string();
-            let at = e.get("at").and_then(|x| x.as_u64()).unwrap_or(0);
+            let until = e.get("until").and_then(|x| x.as_u64()).unwrap_or(0);
             let (h, c, ua) = (s("host"), s("cookie"), s("ua"));
-            if h.is_empty() || c.is_empty() || ua.is_empty() || now.saturating_sub(at) > 86_400 {
+            if h.is_empty() || c.is_empty() || ua.is_empty() || until <= now {
                 continue;
             }
             if let Ok(mut hs) = CF_HOSTS.lock()
@@ -82,9 +123,9 @@ fn load_cf_disk() {
                 hs.push(h.clone());
             }
             if let Ok(mut p) = CF_PASS.lock()
-                && !p.iter().any(|x| x.0 == h)
+                && !p.iter().any(|x| x.host == h)
             {
-                p.push((h, c, ua));
+                p.push(Session { host: h, cookie: c, ua, until });
                 n += 1;
             }
         }
@@ -93,9 +134,11 @@ fn load_cf_disk() {
 }
 
 fn save_cf_disk() {
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    if !ON_DISK.load(std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
     let Ok(p) = CF_PASS.lock() else { return };
-    let v: Vec<serde_json::Value> = p.iter().map(|(h, c, ua)| serde_json::json!({"host": h, "cookie": c, "ua": ua, "at": now})).collect();
+    let v: Vec<serde_json::Value> = p.iter().map(|s| serde_json::json!({"host": s.host, "cookie": s.cookie, "ua": s.ua, "until": s.until})).collect();
     drop(p);
     let path = cf_disk_path();
     if let Some(d) = path.parent() {
@@ -108,7 +151,7 @@ fn save_cf_disk() {
 fn drop_cf_pass(url: &str) {
     let h = host_of(url);
     if let Ok(mut v) = CF_PASS.lock() {
-        v.retain(|x| x.0 != h);
+        v.retain(|x| x.host != h);
     }
     save_cf_disk();
 }
@@ -118,11 +161,13 @@ fn learn_cf_pass(url: &str) {
     if let Ok((c, ua)) = b.cookies(url)
         && c.contains("cf_clearance")
         && !ua.is_empty()
-        && let Ok(mut v) = CF_PASS.lock()
     {
-        let h = host_of(url);
-        v.retain(|x| x.0 != h);
-        v.push((h, c, ua));
+        let day = unix_now() + 86_400;
+        let until = b.cookie_expiry(url).map_or(day, |t| t.min(day));
+        let Ok(mut v) = CF_PASS.lock() else { return };
+        let host = host_of(url);
+        v.retain(|x| x.host != host);
+        v.push(Session { host, cookie: c, ua, until });
         drop(v);
         save_cf_disk();
     }
@@ -182,14 +227,17 @@ impl Http {
         {
             // fast path: plain HTTP with the browser's clearance cookie (a page through the browser takes seconds)
             let t0 = std::time::Instant::now();
-            static FAST_OFF_UNTIL: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
-            let fast_off = FAST_OFF_UNTIL.lock().ok().and_then(|g| *g).is_some_and(|t| std::time::Instant::now() < t);
+            // per host: one site refusing its cookie says nothing about the others
+            static FAST_OFF_UNTIL: std::sync::Mutex<Vec<(String, std::time::Instant)>> = std::sync::Mutex::new(Vec::new());
+            let host = host_of(url);
+            let fast_off = FAST_OFF_UNTIL.lock().is_ok_and(|g| g.iter().any(|x| x.0 == host && t0 < x.1));
             if let Some((cookie, ua)) = cf_pass(url).filter(|_| !fast_off) {
                 // short leash: when Cloudflare stops honouring the cookie it tends to stall the connection rather
                 // than refuse it; after a miss the fast path rests for 10 minutes
                 let off = || {
                     if let Ok(mut g) = FAST_OFF_UNTIL.lock() {
-                        *g = Some(std::time::Instant::now() + Duration::from_secs(600));
+                        g.retain(|x| x.0 != host);
+                        g.push((host.clone(), std::time::Instant::now() + Duration::from_secs(600)));
                     }
                 };
                 let mut req = self.c.get(url).header("Cookie", cookie).header(USER_AGENT, ua).timeout(Duration::from_secs(6));
@@ -240,6 +288,8 @@ impl Http {
                     }
                 }
                 match browser() {
+                    // the browser may still hold a clearance from an earlier run: no page to open then
+                    Some(_) if cf_pass(url).is_none() && { learn_cf_pass(url); cf_pass(url).is_some() } => self.get(url, referer),
                     Some(b) => {
                         note(&format!("challenge -> browser {url}"));
                         let t1 = std::time::Instant::now();

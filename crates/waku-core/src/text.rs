@@ -177,6 +177,8 @@ pub fn norm(s: &str) -> String {
         .to_lowercase()
         .chars()
         .map(fold_lookalike)
+        // Thai tone marks and the silent mark are typed or left out at will: they must not split a word
+        .filter(|c| !('\u{e47}'..='\u{e4e}').contains(c))
         .map(|c| if c.is_alphanumeric() { c } else { ' ' })
         .collect();
     clean(&t)
@@ -203,7 +205,12 @@ fn word_sim(q: &str, h: &str) -> f32 {
     }
     if !q.is_ascii() {
         // Thai etc. has no word breaks: plain substring match
-        return if h.contains(q) { 0.9 } else { 0.0 };
+        if h.contains(q) {
+            return 0.9;
+        }
+        // one letter off (วันพีช / วันพีซ)
+        let long = q.chars().count() >= 5 && h.chars().count().abs_diff(q.chars().count()) <= 1;
+        return if long && levenshtein(q, h) <= 1 { 0.8 } else { 0.0 };
     }
     let ql = q.chars().count();
     let hl = h.chars().count();
@@ -260,6 +267,8 @@ pub fn score(query: &str, hay: &str) -> f32 {
         if ok {
             s += 0.1;
         }
+        // look-alike words never tie with the name itself ("You're Next … Hero" for "Re:Zero")
+        s = s.min(0.95);
     }
     let qc = qw.join("");
     let hc = hw.join("");
@@ -280,6 +289,14 @@ pub fn title_similarity(a: &str, b: &str) -> f32 {
     } else {
         s
     }
+}
+
+/// The Latin name a site title starts with, without season and year: what other sites most likely know it by.
+pub fn latin_part(title: &str) -> String {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| Regex::new(r"(?i)\s*(\(|:|\bseason\b|\b\d(st|nd|rd|th)\b|\bpart\b).*$").unwrap());
+    let ascii: String = title.chars().take_while(|c| c.is_ascii()).collect();
+    clean(&re.replace(&ascii, ""))
 }
 
 pub fn season_of(title: &str) -> Option<u32> {
@@ -334,9 +351,19 @@ mod tests {
     }
 
     #[test]
+    fn thai_spelling() {
+        assert!(score("วันพีช", "One Piece วันพีซ") >= 0.8);
+        assert!(score("โซโล่เลเวลลิ่ง", "Solo Leveling โซโลเลเวลลิง") >= 0.8);
+        assert_eq!(latin_part("Sousou no Frieren Season 2 (2026) คำอธิษฐาน ซีซั่น 2"), "Sousou no Frieren");
+        assert_eq!(latin_part("ดาบพิฆาตอสูร"), "");
+    }
+
+    #[test]
     fn fuzzy() {
         assert!(score("re zero", "Re:Zero kara Hajimeru") > 0.8);
         assert!(score("rezero", "Re Zero") >= 0.9);
+        assert!(score("Re:Zero", "My Hero Academia You re Next") < score("Re:Zero", "Re:Zero kara Hajimeru"));
+        assert!(score("Kono Subarashii", "Subarashiki Kono Sekai") < score("Kono Subarashii", "Kono Subarashii Sekai ni"));
         assert!(score("frieren", "Sousou no Frieren") > 0.8);
         assert!(score("naruto", "Bleach") < 0.3);
         assert!(title_similarity("Grand Blue Season 3", "Grand Blue") < 0.6);

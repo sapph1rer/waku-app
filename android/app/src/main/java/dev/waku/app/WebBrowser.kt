@@ -8,12 +8,15 @@ import android.util.Log
 import android.view.View
 import android.view.ViewGroup
 import android.webkit.CookieManager
-import android.webkit.JavascriptInterface
+import android.webkit.WebResourceError
+import android.webkit.WebResourceResponse
 import android.webkit.WebResourceRequest
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import android.widget.FrameLayout
 import androidx.annotation.Keep
+import androidx.webkit.CookieManagerCompat
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
 import kotlinx.coroutines.CompletableDeferred
@@ -29,6 +32,8 @@ import org.json.JSONArray
 import org.json.JSONObject
 import org.json.JSONTokener
 import java.lang.ref.WeakReference
+import java.text.SimpleDateFormat
+import java.util.Locale
 import kotlin.coroutines.resume
 
 /**
@@ -49,6 +54,10 @@ class WebBrowser(private val app: Context) {
     private var pageOrigin = "" // a page of this site is still open and has passed its check
     private var answer: CompletableDeferred<JSONObject>? = null
     private var token = 0
+    private var failure: String? = null // the main page could not be loaded
+    private var status = 200
+    private var sniffing = false
+    private var mitigated = false // Cloudflare said "challenge" in the answer's headers
 
     @Keep
     fun call(req: String): String = runBlocking {
@@ -61,12 +70,13 @@ class WebBrowser(private val app: Context) {
                 try {
                     val url = r.getString("url")
                     when (r.getString("op")) {
-                        "cookies" -> JSONObject().put("cookies", cookies(url)).put("ua", ua)
+                        "cookies" -> { view(); JSONObject().put("cookies", cookies(url)).put("ua", ua).put("expires", clearanceEnd(url)) }
                         "fetch" -> fetch(url, r.str("referer"))
                         else -> sniff(url, r.str("referer"))
                     }
                 } catch (e: Exception) {
                     pageOrigin = ""
+                    hide()
                     done()
                     JSONObject().put("error", e.message ?: "browser error")
                 }.also { Log.i("waku", "browser done ${System.currentTimeMillis() - began} ms ${it.optString("error")}") }.toString()
@@ -75,6 +85,15 @@ class WebBrowser(private val app: Context) {
     }
 
     private fun cookies(url: String) = CookieManager.getInstance().getCookie(url) ?: ""
+
+    /** When this site's clearance ends (unix seconds); null when the WebView cannot say. */
+    private fun clearanceEnd(url: String): Long? {
+        if (!WebViewFeature.isFeatureSupported(WebViewFeature.GET_COOKIE_INFO)) return null
+        val c = CookieManagerCompat.getCookieInfo(CookieManager.getInstance(), url).firstOrNull { it.startsWith("cf_clearance") } ?: return null
+        val at = Regex("(?i)expires=([^;]+)").find(c)?.groupValues?.get(1) ?: return null
+        return runCatching { SimpleDateFormat("EEE, dd MMM yyyy HH:mm:ss zzz", Locale.US).parse(at.replace('-', ' '))!!.time / 1000 }.getOrNull()
+    }
+
     private fun origin(u: String) = u.split('/').take(3).joinToString("/")
 
     @SuppressLint("SetJavaScriptEnabled")
@@ -83,23 +102,27 @@ class WebBrowser(private val app: Context) {
             javaScriptEnabled = true
             domStorageEnabled = true
             mediaPlaybackRequiresUserGesture = false
-            mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
+            allowFileAccess = false
+            allowContentAccess = false
             // Cloudflare treats the WebView marker as a bot
             userAgentString = userAgentString.replace("; wv", "").replace("Version/4.0 ", "")
             ua = userAgentString
         }
         w.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
-        CookieManager.getInstance().setAcceptThirdPartyCookies(w, true)
-        w.addJavascriptInterface(object {
-            @JavascriptInterface
-            fun postMessage(s: String) {
-                val m = JSONObject(s)
-                w.post {
-                    if (m.optString("k") == "media") media.putIfAbsent(m.getString("url"), m.optString("page"))
-                    if (m.optString("k") == "fetch" && m.optInt("t") == token) answer?.complete(m)
+        // players sit on hosts nobody can list in advance, so any page may speak here; what it says is checked:
+        // only the page itself (not its frames), only while asked, only web links
+        if (WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)) {
+            WebViewCompat.addWebMessageListener(w, "ipc", setOf("*")) { _, message, from, isMainFrame, _ ->
+                val m = message.data?.takeIf { isMainFrame }?.let { runCatching { JSONObject(it) }.getOrNull() } ?: return@addWebMessageListener
+                when (m.optString("k")) {
+                    "media" -> {
+                        val url = m.optString("url")
+                        if (sniffing && media.size < 60 && isWeb(url)) media.putIfAbsent(url, m.optString("page").takeIf(::isWeb) ?: "")
+                    }
+                    "fetch" -> if (from.toString() == pageOrigin && m.optInt("t") == token) answer?.complete(m)
                 }
             }
-        }, "ipc")
+        }
         if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
             val hook = app.assets.open("hook.js").bufferedReader().readText()
             WebViewCompat.addDocumentStartJavaScript(w, hook, setOf("*"))
@@ -107,6 +130,16 @@ class WebBrowser(private val app: Context) {
         w.webViewClient = object : WebViewClient() {
             override fun onPageStarted(view: WebView, url: String, favicon: Bitmap?) {
                 if (url != "about:blank") started = true
+            }
+
+            override fun onReceivedError(view: WebView, request: WebResourceRequest, error: WebResourceError) {
+                if (request.isForMainFrame) failure = "browser: ${error.description}"
+            }
+
+            override fun onReceivedHttpError(view: WebView, request: WebResourceRequest, response: WebResourceResponse) {
+                if (!request.isForMainFrame) return
+                status = response.statusCode
+                if (response.responseHeaders.orEmpty().any { it.key.equals("cf-mitigated", true) && it.value.equals("challenge", true) }) mitigated = true
             }
 
             // ad scripts like to send the window elsewhere
@@ -119,8 +152,32 @@ class WebBrowser(private val app: Context) {
         web = w
     }
 
-    private fun load(url: String, referer: String?): WebView {
+    private fun isWeb(u: String) = u.length < 4096 && (u.startsWith("https://") || u.startsWith("http://"))
+
+    /** The page goes on top of the app's verification screen, below its title bar. */
+    private fun show(w: WebView) {
+        val d = w.resources.displayMetrics.density
+        w.layoutParams = FrameLayout.LayoutParams(-1, -1).apply { topMargin = (Verify.BAR * d).toInt() }
+        w.bringToFront()
+    }
+
+    /** Back behind the app; the page and its session stay. */
+    private fun hide() {
+        val w = web ?: return
+        (w.parent as? ViewGroup)?.let {
+            if (it.indexOfChild(w) != 0) { it.removeView(w); it.addView(w, 0, FrameLayout.LayoutParams(-1, -1)) }
+        }
+    }
+
+    private fun load(url: String, referer: String?, sniff: Boolean): WebView {
         val w = view()
+        sniffing = sniff
+        failure = null
+        mitigated = false
+        status = 200
+        // embedded players need their own cookies and sometimes plain-http pictures; ordinary pages do not
+        CookieManager.getInstance().setAcceptThirdPartyCookies(w, sniff)
+        w.settings.mixedContentMode = if (sniff) WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE else WebSettings.MIXED_CONTENT_NEVER_ALLOW
         activity.get()?.findViewById<ViewGroup>(android.R.id.content)?.let { content ->
             // under the app's own view: laid out full size, seen only when a check needs a tap
             if (w.parent !== content) {
@@ -137,9 +194,8 @@ class WebBrowser(private val app: Context) {
     }
 
     private fun done() {
-        val w = web ?: return
-        (w.parent as? ViewGroup)?.let { if (it.indexOfChild(w) != 0) { it.removeView(w); it.addView(w, 0) } }
-        w.loadUrl("about:blank")
+        sniffing = false
+        web?.loadUrl("about:blank")
     }
 
     private suspend fun js(w: WebView, code: String): String = suspendCancellableCoroutine { c ->
@@ -174,36 +230,58 @@ class WebBrowser(private val app: Context) {
     private suspend fun fetch(url: String, referer: String?): JSONObject {
         inPage(url)?.let { return JSONObject().put("html", it) }
         pageOrigin = ""
-        val w = load(url, referer)
+        val host = url.substringAfter("://").substringBefore('/')
+        if (Verify.declined(host)) throw RuntimeException("cf-cancelled $host")
+        Verify.idle()
+        fun clearance() = cookies(url).split("; ").firstOrNull { it.startsWith("cf_clearance=") }
+        val before = clearance()
+        val w = load(url, referer, false)
         val start = System.currentTimeMillis()
-        while (System.currentTimeMillis() - start < 60_000) {
+        var shown = 0L
+        while (true) {
             delay(400)
+            val now = System.currentTimeMillis()
+            failure?.let { Verify.idle(); throw RuntimeException(it) }
+            if (Verify.declined(host)) throw RuntimeException("cf-cancelled $host")
+            if (shown == 0L && now - start > 30_000) { Verify.failed(); throw RuntimeException(if (Verify.active) "cf-timeout $host" else "browser: page load timeout") }
+            if (shown != 0L && now - shown > 120_000) { Verify.failed(); throw RuntimeException("cf-timeout $host") }
             if (!started) continue
-            val (ready, challenged) = state(w)
-            if (challenged) {
+            val (ready, seen) = state(w)
+            // the header is certain where the page's text is a guess; it holds until a new clearance arrives
+            if (seen || mitigated && clearance() == before) {
+                Verify.detected(host)
                 // does not pass on its own: the person has to tap it
-                if (System.currentTimeMillis() - start > 8_000 && w.visibility == View.VISIBLE) w.bringToFront()
+                if (shown == 0L && now - start > 10_000) {
+                    if (activity.get()?.hasWindowFocus() != true) { Verify.idle(); throw RuntimeException("cf-background $host") }
+                    shown = now
+                    Verify.waiting()
+                    show(w)
+                }
             } else if (ready) {
+                if (Verify.active) Verify.checking() else if (status >= 400) throw RuntimeException("GET $url (browser) -> HTTP $status")
                 val html = JSONTokener(js(w, "document.documentElement.outerHTML")).nextValue() as? String ?: ""
                 if (html.length >= 64) {
                     // stays open for the next request to this site
                     pageOrigin = origin(url)
-                    (w.parent as? ViewGroup)?.let { if (it.indexOfChild(w) != 0) { it.removeView(w); it.addView(w, 0) } }
+                    CookieManager.getInstance().flush()
+                    hide()
+                    Verify.passed()
                     return JSONObject().put("html", html)
                 }
             }
         }
-        throw RuntimeException("browser check not passed")
     }
 
     private suspend fun sniff(url: String, referer: String?): JSONObject {
         pageOrigin = ""
-        val w = load(url, referer)
+        val w = load(url, referer, true)
         val start = System.currentTimeMillis()
         var first = 0L
         var tick = 0
         while (System.currentTimeMillis() - start < 25_000) {
             delay(500)
+            // a dead player page: no use waiting for it to ask for a video
+            if (media.isEmpty() && (failure != null || status == 404 || status == 410)) break
             if (media.isNotEmpty() && first == 0L) first = System.currentTimeMillis()
             if (first != 0L && System.currentTimeMillis() - first > 2_500) break
             if (started && ++tick % 3 == 0) js(w, "window.__wkKick&&window.__wkKick()")

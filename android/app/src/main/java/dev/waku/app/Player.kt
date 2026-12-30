@@ -1,10 +1,13 @@
 package dev.waku.app
 
 import android.app.Activity
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.widget.Toast
 import android.os.Build
-import android.util.Log
+import android.net.Uri
+import android.os.PowerManager
 import android.util.Rational
 import android.content.pm.ActivityInfo
 import android.view.WindowManager
@@ -21,9 +24,12 @@ import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.*
+import androidx.compose.material.icons.outlined.Bedtime
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -32,6 +38,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -40,75 +47,25 @@ import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
-import androidx.media3.common.MediaItem
-import androidx.media3.common.MimeTypes
-import androidx.media3.common.PlaybackException
+import androidx.media3.common.MediaMetadata
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
-import androidx.media3.datasource.okhttp.OkHttpDataSource
-import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy
-import androidx.media3.exoplayer.ExoPlayer
-import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.ui.PlayerView
 import kotlinx.coroutines.*
-import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.flow.collectLatest
 import org.json.JSONObject
 
 /** Picture-in-picture: whether the player screen is up, and whether the window is the small one. */
 object Pip {
     var active by mutableStateOf(false)
     var inPip by mutableStateOf(false)
+    var leftAt = 0L // when the small window last went away
 }
 
 fun pipParams(): android.app.PictureInPictureParams = android.app.PictureInPictureParams.Builder().setAspectRatio(Rational(16, 9)).build()
 
-/** ExoPlayer plus what one link needs: its headers, and ready / error / ended as events. */
 @OptIn(UnstableApi::class)
-class Engine(context: Context) {
-    private val http = OkHttpDataSource.Factory(Net)
-    val events = Channel<String>(Channel.UNLIMITED)
-    val player: ExoPlayer = ExoPlayer.Builder(context)
-        .setMediaSourceFactory(
-            DefaultMediaSourceFactory(context).setDataSourceFactory(http)
-                // one retry: a dead link should give way to the next one quickly
-                .setLoadErrorHandlingPolicy(DefaultLoadErrorHandlingPolicy(1)),
-        )
-        .setSeekBackIncrementMs(10_000).setSeekForwardIncrementMs(10_000)
-        .build()
-
-    init {
-        player.addListener(object : Player.Listener {
-            override fun onPlaybackStateChanged(playbackState: Int) {
-                if (playbackState == Player.STATE_READY) events.trySend("ready")
-                if (playbackState == Player.STATE_ENDED) events.trySend("ended")
-            }
-
-            override fun onPlayerError(error: PlaybackException) { events.trySend("error ${error.errorCodeName}") }
-        })
-    }
-
-    /** Opens one link (player::candidates on the Rust side): "ready", "ended", "error …" or "timeout". */
-    suspend fun open(c: JSONObject, startMs: Long): String {
-        while (events.tryReceive().isSuccess) Unit
-        val url = c.getString("url")
-        val headers = c.getJSONArray("headers").strings()
-        val hls = c.getBoolean("forceHls") || url.lowercase().substringBefore('?').endsWith(".m3u8")
-        // HLS goes through the loopback proxy (adds the headers, cleans disguised segments)
-        val play = if (hls) Core.ask("proxy", "url" to url, "referrer" to c.getString("referrer"), "userAgent" to c.getString("userAgent"), "headers" to c.getJSONArray("headers")) as String else url
-        http.setUserAgent(c.getString("userAgent"))
-        http.setDefaultRequestProperties(
-            if (hls) emptyMap()
-            else headers.associate { it.substringBefore(':').trim() to it.substringAfter(':').trim() } + ("Referer" to c.getString("referrer")),
-        )
-        player.setMediaItem(MediaItem.Builder().setUri(play).apply { if (hls) setMimeType(MimeTypes.APPLICATION_M3U8) }.build(), startMs)
-        player.prepare()
-        val event = withTimeoutOrNull(20_000) { events.receive() } ?: "timeout"
-        Log.i("waku", "play ${c.getString("source")} ${c.getString("server")} hls=$hls ${url.take(120)} -> $event ${player.playerError?.cause?.message ?: ""}")
-        return event
-    }
-}
-
-@OptIn(UnstableApi::class)
+@kotlin.OptIn(ExperimentalLayoutApi::class, ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 fun PlayerScreen(nav: Nav, route: Route.Play) {
     val context = LocalContext.current
@@ -137,9 +94,12 @@ fun PlayerScreen(nav: Nav, route: Route.Play) {
     var notified by remember { mutableStateOf("") }
     val engine = remember { Engine(context) }
     val player = engine.player
-    val events = engine.events
+    var info by remember { mutableStateOf(false) }
+    var sleep by remember { mutableIntStateOf(0) } // sleep timer: minutes, or SLEEP_EPISODE
+    var slept by remember { mutableStateOf(false) } // it ran out while an episode was opening
 
     fun save(ended: Boolean = false) {
+        if (status != null) return // still opening: the player holds the previous episode's position
         val dur = player.duration
         val pos = player.currentPosition
         if (dur <= 0 || pos <= 0) return
@@ -163,9 +123,9 @@ fun PlayerScreen(nav: Nav, route: Route.Play) {
     }
 
     fun go(to: Int) {
+        if (to !in route.episodes.indices) return
         save()
         player.stop()
-        player.clearMediaItems()
         forced = null
         forcedHeight = null
         position = -1
@@ -185,27 +145,54 @@ fun PlayerScreen(nav: Nav, route: Route.Play) {
         if (Build.VERSION.SDK_INT >= 31) activity.setPictureInPictureParams(android.app.PictureInPictureParams.Builder().setAspectRatio(Rational(16, 9)).setAutoEnterEnabled(true).build())
         bars.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
         bars.hide(WindowInsetsCompat.Type.systemBars())
+        PlaybackService.start(activity.applicationContext, player) { go(index + it) }
         onDispose {
             Pip.active = false
             if (Build.VERSION.SDK_INT >= 31) activity.setPictureInPictureParams(android.app.PictureInPictureParams.Builder().setAutoEnterEnabled(false).build())
             save()
-            player.release()
+            PlaybackService.stop(activity.applicationContext)
+            engine.release()
             bars.show(WindowInsetsCompat.Type.systemBars())
             window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
             activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
         }
     }
     LaunchedEffect(Pip.inPip) { if (Pip.inPip) controls = false }
-    LifecycleEventEffect(Lifecycle.Event.ON_STOP) { player.pause(); save() }
+    LaunchedEffect(sleep) {
+        if (sleep <= 0) return@LaunchedEffect
+        delay(sleep * 60_000L)
+        if (status != null) slept = true
+        player.pause()
+        sleep = 0
+    }
+    // paused (by hand or by the sleep timer): the phone may turn its screen off
+    LaunchedEffect(playing, status != null, failed) {
+        val on = playing || status != null && !failed
+        if (on) activity.window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) else activity.window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+    }
+    LifecycleEventEffect(Lifecycle.Event.ON_STOP) {
+        // the small window closed by hand means stop; a locked screen or another app keeps the sound when allowed
+        val locked = !(context.getSystemService(Context.POWER_SERVICE) as PowerManager).isInteractive
+        val closed = !locked && (Pip.inPip || System.currentTimeMillis() - Pip.leftAt < 1_000)
+        if (closed || !Background.on(context)) player.pause()
+        save()
+    }
 
     // find a link that plays: every server of this source, then the same episode on other sources
-    LaunchedEffect(index, attempt) {
+    // (from a flow, not as the effect's key: the screen does not recompose while it is off, the next episode must start all the same)
+    LaunchedEffect(Unit) { var tried = 0; snapshotFlow { index to attempt }.collectLatest {
+        val asked = attempt != tried // the user pressed retry or picked a server: do as told
+        tried = attempt
         val ep = route.episodes[index]
         val source = detail.getString("source")
         failed = false
         if (position < 0) position = runCatching { ((Core.ask("resume", "url" to ep.getString("url")) as Number).toDouble() * 1000).toLong() }.getOrDefault(0)
         var lastError = ""
         var recorded = false
+        var dropped = false
+        val dead = HashSet<String>() // servers often share one address
+        val meta = MediaMetadata.Builder().setTitle("${detail.getString("title")} · ${ep.getString("label")}").setArtist("Waku")
+            .setArtworkUri(detail.str("poster")?.let(Uri::parse)).build()
 
         /** Plays the stream until the episode ends (true) or none of its links work (false). */
         suspend fun tryStream(st: JSONObject): Boolean {
@@ -219,17 +206,21 @@ fun PlayerScreen(nav: Nav, route: Route.Play) {
             // the same address comes with a few header sets: two tries, then move on (a dead link costs ~5 s each)
             val tries = all.groupBy { it.getString("url") }.values.flatMap { it.take(2) }
             for (c in if (wanted == null) tries else tries.sortedByDescending { it.optInt("height") == wanted }) {
-                player.playWhenReady = true
-                var event = runCatching { engine.open(c, position) }.getOrElse { if (it is CancellationException) throw it; it.message ?: "error" }
+                if (c.getString("url") in dead) continue
+                player.playWhenReady = !slept
+                var event = runCatching { engine.open(c, position, meta) { status = "ไม่มีอินเทอร์เน็ต รอเชื่อมต่อใหม่…" } }.getOrElse { if (it is CancellationException) throw it; it.message ?: "error" }
                 val ok = event == "ready" || event == "ended"
-                runCatching { Core.ask("report", "url" to c.getString("url"), "source" to c.getString("source"), "ok" to ok) }
+                runCatching { Core.ask("report", "url" to c.getString("url"), "ok" to ok) }
                 if (!ok) {
                     lastError = event
+                    if (engine.fault.hostDown) dead.add(c.getString("url"))
                     player.stop()
                     continue
                 }
                 status = null
+                slept = false
                 val used = st.getString("source")
+                runCatching { Core.ask("reportSource", "source" to used, "ok" to true) }
                 if (used != source && notified != "$index $used") {
                     notified = "$index $used"
                     Toast.makeText(context, "$source เล่นตอนนี้ไม่ได้ สลับไป $used", Toast.LENGTH_LONG).show()
@@ -239,13 +230,11 @@ fun PlayerScreen(nav: Nav, route: Route.Play) {
                     val card = JSONObject().put("source", source).put("url", detail.getString("url")).put("title", detail.getString("title")).put("poster", detail.opt("poster") ?: JSONObject.NULL)
                     runCatching { Core.ask("watched", "card" to card, "ep" to ep); Lib.refresh() }
                 }
-                while (event != "ended") {
-                    event = events.receive()
-                    if (event.startsWith("error")) break
-                }
+                if (event != "ended") event = engine.watch()
                 if (event == "ended") return true
                 // dropped mid-way: keep the place and try the next link
                 lastError = event
+                dropped = true
                 position = player.currentPosition
                 status = "สตรีมหลุด กำลังลองลิงก์อื่น…"
             }
@@ -255,39 +244,61 @@ fun PlayerScreen(nav: Nav, route: Route.Play) {
         status = "กำลังหาเซิร์ฟเวอร์ของ ${ep.getString("label")}…"
         var done = false
         forced?.let { done = tryStream(it) }
-        if (!done) {
-            runCatching { Core.list("streams", "source" to source, "url" to ep.getString("url")) }
-                .onSuccess { list ->
-                    servers = list
-                    for (st in list) if (tryStream(st)) { done = true; break }
-                }
-                .onFailure { if (it is CancellationException) throw it; lastError = it.message ?: "" }
+        // links read from the page first; the hidden browser takes up to 25 s a server, so only two of those
+        suspend fun tryAll(list: List<JSONObject>): Boolean {
+            val (direct, slow) = list.partition { it.optString("rank") == "Direct" }
+            return (direct + slow.take(2)).any { tryStream(it) }
         }
-        if (!done) {
-            status = "กำลังหาตอนเดียวกันจากเว็บอื่น…"
+        suspend fun own(): Boolean = runCatching { dead.clear(); Core.list("streams", "source" to source, "url" to ep.getString("url")) }
+            .onFailure { if (it is CancellationException) throw it; lastError = it.message ?: "" }
+            .getOrNull()?.let { servers = it; tryAll(it) } ?: false
+        // no server of this site worked: remembered for a while, unless the fault is on our side
+        suspend fun gone(id: String) {
+            if (!recorded && engine.online() && "cf-" !in lastError) runCatching { Core.ask("reportSource", "source" to id, "ok" to false) }
+        }
+        suspend fun others(): Boolean {
             val others = runCatching { Core.list("alternatives", "detail" to detail, "ep" to ep) }.getOrElse { if (it is CancellationException) throw it; emptyList() }
             for (o in others) {
                 val list = runCatching { Core.list("streams", "source" to o.getString("source"), "url" to o.getString("url")) }.getOrElse { if (it is CancellationException) throw it; emptyList() }
                 if (list.isNotEmpty()) servers = list
-                for (st in list) if (tryStream(st)) { done = true; break }
-                if (done) break
+                if (tryAll(list)) return true
+                gone(o.getString("source"))
             }
+            return false
+        }
+        // it failed a moment ago: another site first, this one only when nobody else has the episode
+        val avoid = !done && !asked && runCatching { Core.ask("isDown", "source" to source) == true }.getOrDefault(false)
+        if (avoid) {
+            status = "$source เพิ่งเล่นไม่ได้ กำลังหาจากเว็บอื่น…"
+            done = others()
+        }
+        if (!done) done = own()
+        // it was playing: links expire, so ask the site for new ones and go on from the same place
+        if (!done && dropped) done = own()
+        if (!done && engine.waitForNetwork { status = "ไม่มีอินเทอร์เน็ต รอเชื่อมต่อใหม่…" }) done = own()
+        if (!done) gone(source)
+        if (!done && !avoid) {
+            status = "กำลังหาตอนเดียวกันจากเว็บอื่น…"
+            done = others()
         }
         if (!done) {
             failed = true
             status = "หาลิงก์ที่เล่นได้ไม่เจอ\n${friendly(lastError.lineSequence().first())}\nลองเปลี่ยนเซิร์ฟเวอร์ที่ปุ่มบนขวา หรือกดลองใหม่"
         } else {
             save(ended = true)
-            if (Prefs.autoNext && index + 1 < route.episodes.size) go(index + 1)
+            if (sleep != SLEEP_EPISODE && Prefs.autoNext && index + 1 < route.episodes.size) go(index + 1)
+            else player.pause() // nothing follows: lets the screen turn off
+            if (sleep == SLEEP_EPISODE) sleep = 0
         }
-    }
+    } }
 
     // skip openings / endings by themselves (AniSkip), once each
-    LaunchedEffect(index) {
+    LaunchedEffect(Unit) { snapshotFlow { index }.collectLatest {
         skip = null
         val num = route.episodes[index].optDouble("num")
-        if (num % 1.0 != 0.0) return@LaunchedEffect
-        while (player.duration <= 0) delay(500)
+        if (num % 1.0 != 0.0) return@collectLatest
+        delay(1000) // the previous episode's length stays until the new one opens
+        while (status != null || player.duration <= 0) delay(500)
         val times = runCatching {
             val meta = Core.obj("meta", "title" to detail.getString("title"), "url" to detail.getString("url"), "eps" to route.episodes.size)
             Core.list("skips", "malId" to meta.getLong("mal_id"), "ep" to num.toInt(), "len" to player.duration / 1000.0)
@@ -300,7 +311,7 @@ fun PlayerScreen(nav: Nav, route: Route.Play) {
             if (i >= 0 && Prefs.autoSkip && done.add(i)) player.seekTo((times[i].getDouble("end") * 1000).toLong())
             delay(500)
         }
-    }
+    } }
     LaunchedEffect(Unit) { while (true) { delay(5000); if (player.isPlaying) save() } }
     LaunchedEffect(Unit) {
         while (true) {
@@ -323,6 +334,8 @@ fun PlayerScreen(nav: Nav, route: Route.Play) {
     }
     fun pause() {
         if (status != null) return
+        // at the end: once more from the start
+        if (player.playbackState == Player.STATE_ENDED) { position = 0; attempt++; return }
         player.playWhenReady = !player.playWhenReady
         playing = player.playWhenReady
     }
@@ -347,15 +360,22 @@ fun PlayerScreen(nav: Nav, route: Route.Play) {
             controls && status == null && !scrubbing, Modifier.align(Alignment.Center),
             enter = fadeIn() + scaleIn(initialScale = 0.9f), exit = fadeOut() + scaleOut(targetScale = 0.9f),
         ) {
-            CenterButtons(playing, buffering, ::jump, { pause(); touched++ }, Modifier)
+            CenterButtons(
+                playing, buffering, ::jump, { pause(); touched++ }, Modifier,
+                if (index > 0) ({ go(index - 1) }) else null, if (index + 1 < route.episodes.size) ({ go(index + 1) }) else null,
+            )
         }
-        if (status == null && buffering && !controls) CircularProgressIndicator(Modifier.align(Alignment.Center), color = Accent)
+        if (status == null && buffering && !controls) LoadingIndicator(Modifier.align(Alignment.Center))
 
         status?.let {
             Column(Modifier.align(Alignment.Center).padding(32.dp), horizontalAlignment = Alignment.CenterHorizontally) {
-                if (!failed) CircularProgressIndicator()
-                Text(it, color = Color.White, modifier = Modifier.padding(top = 12.dp), maxLines = 4, overflow = TextOverflow.Ellipsis)
-                if (failed) TextButton({ retry(null, null) }) { Text("ลองใหม่") }
+                if (!failed) ContainedLoadingIndicator()
+                Text(if (failed) it else Verify.note ?: it, color = Color.White, modifier = Modifier.padding(top = 12.dp), maxLines = 4, overflow = TextOverflow.Ellipsis)
+                if (failed) Row {
+                    TextButton({ Verify.retry(); retry(null, null) }) { Text("ลองใหม่") }
+                    if (index + 1 < route.episodes.size) TextButton({ go(index + 1) }) { Text("ตอนถัดไป") }
+                    TextButton({ info = true }) { Text("รายละเอียด") }
+                }
             }
         }
 
@@ -364,18 +384,20 @@ fun PlayerScreen(nav: Nav, route: Route.Play) {
             enter = slideInVertically { -it } + fadeIn(), exit = slideOutVertically { -it } + fadeOut(),
         ) {
             CompositionLocalProvider(LocalContentColor provides Color.White) {
-            Row(Modifier.fillMaxWidth().background(scrim(top = true)).displayCutoutPadding().padding(bottom = 16.dp), verticalAlignment = Alignment.CenterVertically) {
+            // the phone's own bar (and its pull handle) comes over the top edge: the buttons start below where it would be
+            Row(Modifier.fillMaxWidth().background(scrim(top = true)).displayCutoutPadding().windowInsetsPadding(WindowInsets.statusBarsIgnoringVisibility.only(WindowInsetsSides.Top)).padding(start = 8.dp, end = 8.dp, top = 4.dp, bottom = 16.dp), verticalAlignment = Alignment.CenterVertically) {
                 IconButton({ nav.back() }) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "กลับ", tint = Color.White) }
                 Column(Modifier.weight(1f)) {
                     Text(detail.getString("title"), color = Color.White, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     Text(listOfNotNull(episode.getString("label"), server?.str("source"), server?.str("server")).joinToString(" · "), color = Muted, fontSize = 12.sp)
                 }
                 IconButton({ activity.enterPictureInPictureMode(pipParams()) }) { Icon(Icons.Default.PictureInPictureAlt, "ภาพเล็ก") }
-                Menu(Icons.Default.Dns, "เซิร์ฟเวอร์", { menus += it }, servers.map { it.getString("server") to { retry(it, null) } })
+                Menu(Icons.Default.Dns, "เซิร์ฟเวอร์", { menus += it }, servers.map { it.getString("server") to { retry(it, null) } } + ("ข้อมูลการเล่น" to { info = true }))
+                Menu(if (sleep == 0) Icons.Outlined.Bedtime else Icons.Default.Bedtime, "ตั้งเวลาปิด", { menus += it }, SLEEP.map { (m, name) ->
+                    (if (m == sleep && m != 0) "✓ $name" else name) to { sleep = m }
+                }, if (sleep != 0) Accent else Color.White)
                 val heights = links.mapNotNull { it.optInt("height").takeIf { h -> h > 0 } }.distinct()
                 if (heights.size > 1) Menu(Icons.Default.HighQuality, "ความชัด", { menus += it }, heights.map { h -> "${h}p" to { retry(server, h) } })
-                IconButton({ go(index - 1) }, enabled = index > 0) { Icon(Icons.Default.SkipPrevious, "ตอนก่อนหน้า") }
-                IconButton({ go(index + 1) }, enabled = index + 1 < route.episodes.size) { Icon(Icons.Default.SkipNext, "ตอนถัดไป") }
             }
             }
         }
@@ -389,6 +411,8 @@ fun PlayerScreen(nav: Nav, route: Route.Play) {
                 Modifier.fillMaxWidth().background(scrim(top = false)).displayCutoutPadding().padding(start = 24.dp, end = 24.dp, top = 24.dp, bottom = 10.dp),
             )
         }
+
+        if (info) InfoDialog(engine) { info = false }
 
         AnimatedVisibility(
             skip != null && !Pip.inPip, Modifier.align(Alignment.BottomEnd).padding(end = 32.dp, bottom = 88.dp),
@@ -404,15 +428,39 @@ fun PlayerScreen(nav: Nav, route: Route.Play) {
     }
 }
 
+/** What the player knows about the link; can be copied into a bug report. */
 @Composable
-private fun Menu(icon: ImageVector, label: String, opened: (Int) -> Unit, items: List<Pair<String, () -> Unit>>) {
+private fun InfoDialog(engine: Engine, close: () -> Unit) {
+    val clipboard = LocalContext.current.getSystemService(ClipboardManager::class.java)
+    var text by remember { mutableStateOf("") }
+    LaunchedEffect(Unit) { while (true) { text = engine.diag.text(engine.player); delay(1000) } }
+    AlertDialog(
+        close, title = { Text("ข้อมูลการเล่น") },
+        text = { Text(text, fontFamily = FontFamily.Monospace, fontSize = 12.sp, modifier = Modifier.verticalScroll(rememberScrollState())) },
+        confirmButton = { TextButton({ clipboard.setPrimaryClip(ClipData.newPlainText("Waku", text)); close() }) { Text("คัดลอก") } },
+        dismissButton = { TextButton(close) { Text("ปิด") } },
+    )
+}
+
+/** Whether the sound goes on when the screen is locked or another app is opened. */
+object Background {
+    private fun prefs(c: Context) = c.getSharedPreferences("waku", Context.MODE_PRIVATE)
+    fun on(c: Context) = prefs(c).getBoolean("background", true)
+    fun set(c: Context, on: Boolean) = prefs(c).edit().putBoolean("background", on).apply()
+}
+
+private const val SLEEP_EPISODE = -1
+private val SLEEP = listOf(0 to "ไม่ตั้งเวลา", SLEEP_EPISODE to "หยุดเมื่อจบตอนนี้", 15 to "อีก 15 นาที", 30 to "อีก 30 นาที", 60 to "อีก 1 ชั่วโมง")
+
+@Composable
+private fun Menu(icon: ImageVector, label: String, opened: (Int) -> Unit, items: List<Pair<String, () -> Unit>>, tint: Color = Color.White) {
     var open by remember { mutableStateOf(false) }
     if (open) DisposableEffect(Unit) {
         opened(1)
         onDispose { opened(-1) }
     }
     Box {
-        IconButton({ open = true }, enabled = items.isNotEmpty()) { Icon(icon, label) }
+        IconButton({ open = true }, enabled = items.isNotEmpty()) { Icon(icon, label, tint = if (items.isEmpty()) Color.White.copy(alpha = 0.3f) else tint) }
         DropdownMenu(open, { open = false }) {
             items.forEach { (name, pick) -> DropdownMenuItem({ Text(name) }, { open = false; pick() }) }
         }

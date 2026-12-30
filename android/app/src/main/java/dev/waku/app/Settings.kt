@@ -1,6 +1,8 @@
 package dev.waku.app
 
 import android.util.Log
+import android.webkit.CookieManager
+import android.widget.Toast
 import androidx.compose.animation.animateContentSize
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
@@ -8,6 +10,14 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.outlined.*
+import androidx.compose.foundation.background
+import androidx.compose.foundation.selection.toggleable
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.semantics.Role
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -37,6 +47,7 @@ object Prefs {
  */
 private suspend fun check(engine: Engine, source: String): String {
     var why = "ไม่มีรายการ"
+    val dead = HashSet<String>()
     val cards = Core.list("latest", "source" to source, "page" to 1)
     for (card in cards.take(3)) {
         try {
@@ -46,10 +57,12 @@ private suspend fun check(engine: Engine, source: String): String {
                 val links = runCatching { Core.list("candidates", "stream" to stream, "title" to "") }
                     .getOrElse { if (it is CancellationException) throw it; why = it.message ?: why; emptyList() }
                 for (link in links) {
+                    if (link.getString("url") in dead) continue
                     val event = engine.open(link, 0)
                     engine.player.stop()
                     if (event == "ready") return "เล่นได้ (${stream.getString("server")})"
                     why = event
+                    if (engine.fault.hostDown) dead.add(link.getString("url"))
                 }
             }
         } catch (e: CancellationException) {
@@ -81,71 +94,76 @@ fun SettingsScreen(nav: Nav) {
     }
 
     Column(Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding()) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
+        Row(Modifier.padding(vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
             IconButton({ nav.back() }) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "กลับ") }
             Text("ตั้งค่า", fontSize = 22.sp, fontWeight = FontWeight.Bold)
         }
-        Column(Modifier.verticalScroll(rememberScrollState()).padding(horizontal = 16.dp).animateContentSize()) {
-            Head("การดู")
-            Toggle("ข้ามเพลงเปิด/ปิดอัตโนมัติ", "ปิดแล้วยังกดปุ่มข้ามเองได้", Prefs.autoSkip) { scope.launch { Prefs.set("auto_skip", it) } }
-            Toggle("เล่นตอนถัดไปอัตโนมัติ", null, Prefs.autoNext) { scope.launch { Prefs.set("autoplay_next", it) } }
+        Column(Modifier.verticalScroll(rememberScrollState()).padding(start = 16.dp, end = 16.dp, bottom = 32.dp).animateContentSize()) {
+            var background by remember { mutableStateOf(Background.on(context)) }
+            Group("การดู") {
+                Toggle(Icons.Outlined.FastForward, "ข้ามเพลงเปิดและเพลงปิด", "ข้ามให้เองเมื่อรู้ช่วงเวลา ปิดแล้วยังกดปุ่มข้ามได้", Prefs.autoSkip) { scope.launch { Prefs.set("auto_skip", it) } }
+                Toggle(Icons.Outlined.SkipNext, "เล่นตอนถัดไปต่อเลย", "เริ่มตอนใหม่ทันทีที่ตอนนี้จบ", Prefs.autoNext) { scope.launch { Prefs.set("autoplay_next", it) } }
+                Toggle(Icons.Outlined.Headphones, "เล่นเสียงต่อเมื่อออกจากแอป", "รวมถึงตอนล็อกจอ ควบคุมได้จากการแจ้งเตือนและหูฟัง", background) { background = it; Background.set(context, it) }
+            }
 
-            Head("แหล่ง")
-            Toggle("แหล่ง 18+", "เนื้อหาสำหรับผู้ใหญ่ อายุ 18 ปีขึ้นไปเท่านั้น", Prefs.adult) { if (it) confirm = true else setAdult(false) }
-            Head("แจ้งเตือน")
             var notify by remember { mutableStateOf(NewEps.enabled(context)) }
-            Toggle("แจ้งเตือนตอนใหม่", "เช็กเรื่องใน My List ทุก 6 ชั่วโมง", notify) { notify = it; NewEps.enable(context, it) }
+            Group("แจ้งเตือน") {
+                Toggle(Icons.Outlined.NotificationsActive, "ตอนใหม่ของเรื่องที่บันทึก", "เช็กให้ทุก 6 ชั่วโมงเมื่อมีอินเทอร์เน็ต", notify) { notify = it; NewEps.enable(context, it) }
+            }
 
-            Head("ตรวจสอบ")
-            Text("ลองเปิดวิดีโอจากทุกแหล่งโดยไม่แสดงภาพ ใช้เวลาหลายนาที", color = Muted, fontSize = 12.sp, modifier = Modifier.padding(bottom = 8.dp))
-            OutlinedButton({
-                scope.launch {
-                    checking = true
-                    results.clear()
-                    val engine = Engine(context)
-                    engine.player.volume = 0f
-                    try {
-                        for (s in Core.list("sources")) {
-                            val name = s.getString("name")
-                            results.add(name to "กำลังตรวจ…")
-                            val r = runCatching { check(engine, s.getString("id")) }
-                                .getOrElse { if (it is CancellationException) throw it; "เล่นไม่ได้: ${it.message?.take(90)}" }
-                            Log.i("waku", "check ${s.getString("id")}: $r")
-                            results[results.lastIndex] = name to r
+            Group("แหล่งวิดีโอ") {
+                Toggle(Icons.Outlined.Explicit, "แหล่ง 18+", "สำหรับผู้ใหญ่อายุ 18 ปีขึ้นไปเท่านั้น", Prefs.adult) { if (it) confirm = true else setAdult(false) }
+                Item(Icons.Outlined.PlayCircle, "ตรวจว่าแหล่งไหนเล่นได้", if (checking) "กำลังตรวจ… อย่าเพิ่งออกจากหน้านี้" else "ลองเปิดวิดีโอจริงจากทุกแหล่งโดยไม่แสดงภาพ ใช้เวลาหลายนาที", !checking) {
+                    scope.launch {
+                        checking = true
+                        results.clear()
+                        val engine = Engine(context)
+                        engine.player.volume = 0f
+                        try {
+                            for (s in Core.list("sources")) {
+                                val name = s.getString("name")
+                                results.add(name to "กำลังตรวจ…")
+                                val r = runCatching { check(engine, s.getString("id")) }
+                                    .getOrElse { if (it is CancellationException) throw it; "เล่นไม่ได้: ${it.message?.take(90)}" }
+                                Log.i("waku", "check ${s.getString("id")}: $r")
+                                if (engine.online()) runCatching { Core.ask("reportSource", "source" to s.getString("id"), "ok" to r.startsWith("เล่นได้")) }
+                                results[results.lastIndex] = name to r
+                            }
+                        } finally {
+                            engine.release()
+                            checking = false
                         }
-                    } finally {
-                        engine.player.release()
-                        checking = false
                     }
                 }
-            }, enabled = !checking) { Text(if (checking) "กำลังตรวจ…" else "ตรวจว่าทุกแหล่งเล่นได้") }
-            results.forEach { (name, result) ->
-                Row(Modifier.fillMaxWidth().padding(vertical = 4.dp)) {
-                    Text(name, Modifier.width(110.dp))
-                    Text(result, color = if (result.startsWith("เล่นได้")) Color(0xFF2ABD6C) else Muted, fontSize = 13.sp)
+                results.forEach { (name, result) ->
+                    Row(Modifier.fillMaxWidth().padding(start = 72.dp, end = 16.dp, top = 4.dp, bottom = 8.dp)) {
+                        Text(name, Modifier.width(110.dp), fontSize = 14.sp)
+                        Text(result, color = if (result.startsWith("เล่นได้")) Color(0xFF6FD69A) else Muted, fontSize = 13.sp)
+                    }
                 }
             }
 
-            Head("พื้นที่เก็บข้อมูล")
-            Text("แคชตอนนี้ ${size?.let { "%.1f MB".format(it / 1048576.0) } ?: "…"}")
-            Text("รูปเก็บไม่เกิน 200 MB ของเก่าถูกลบเอง ประวัติและ My List ไม่ถูกลบ", color = Muted, fontSize = 12.sp)
-            OutlinedButton({ clearAllCaches(context); cleared++ }, Modifier.padding(top = 8.dp)) { Text("ล้างแคช") }
+            Group("ข้อมูลในเครื่อง") {
+                Item(Icons.Outlined.CleaningServices, "ล้างแคช · ${size?.let { "%.1f MB".format(it / 1048576.0) } ?: "กำลังนับ…"}", "รูปและข้อมูลที่โหลดซ้ำได้ ประวัติและรายการของคุณไม่ถูกลบ") { clearAllCaches(context); cleared++ }
+                Item(Icons.Outlined.Cookie, "ล้างเซสชันเว็บ", "คุกกี้และผลตรวจ Cloudflare ซึ่งอยู่ในเครื่องนี้เท่านั้น ล้างแล้วอาจต้องยืนยันใหม่") {
+                    CookieManager.getInstance().removeAllCookies(null)
+                    scope.launch { Core.ask("clearSessions"); Toast.makeText(context, "ล้างเซสชันแล้ว", Toast.LENGTH_SHORT).show() }
+                }
+            }
 
-            Head("อัปเดต")
             var status by remember { mutableStateOf<String?>(null) }
             var busy by remember { mutableStateOf(false) }
-            Text("เวอร์ชันที่ใช้ ${Updates.current(context)}")
-            status?.let { Text(it, color = Muted, fontSize = 12.sp) }
-            OutlinedButton({
-                scope.launch {
-                    busy = true
-                    status = runCatching { Updates.run(context) }
-                        .map { if (it == null) "เป็นเวอร์ชันล่าสุดแล้ว" else "มีเวอร์ชันใหม่ ${it.version}" }
-                        .getOrElse { if (it is CancellationException) throw it; "ตรวจสอบไม่ได้: ${it.message}" }
-                    busy = false
+            Group("เกี่ยวกับแอป") {
+                Item(Icons.Outlined.SystemUpdate, "ตรวจสอบอัปเดต", if (busy) "กำลังตรวจสอบ…" else status ?: "เวอร์ชันที่ใช้ ${Updates.current(context)}", !busy) {
+                    scope.launch {
+                        busy = true
+                        status = runCatching { Updates.run(context) }
+                            .map { if (it == null) "${Updates.current(context)} เป็นเวอร์ชันล่าสุดแล้ว" else "มีเวอร์ชันใหม่ ${it.version}" }
+                            .getOrElse { if (it is CancellationException) throw it; "ตรวจสอบไม่ได้: ${friendly(it.message ?: "")}" }
+                        busy = false
+                    }
                 }
-            }, Modifier.padding(top = 8.dp), enabled = !busy) { Text(if (busy) "กำลังตรวจสอบ…" else "ตรวจสอบอัปเดต") }
-            Spacer(Modifier.height(24.dp))
+            }
         }
     }
 
@@ -158,16 +176,32 @@ fun SettingsScreen(nav: Nav) {
     )
 }
 
+/** Settings that belong together, on one card. */
 @Composable
-private fun Head(text: String) = Text(text, color = Accent, fontWeight = FontWeight.Bold, modifier = Modifier.padding(top = 20.dp, bottom = 4.dp))
+private fun Group(title: String, content: @Composable ColumnScope.() -> Unit) {
+    Text(title, color = Accent, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(start = 8.dp, top = 20.dp, bottom = 8.dp))
+    Column(Modifier.fillMaxWidth().clip(MaterialTheme.shapes.large).background(MaterialTheme.colorScheme.surfaceContainer), content = content)
+}
 
 @Composable
-private fun Toggle(title: String, detail: String?, on: Boolean, set: (Boolean) -> Unit) {
-    Row(Modifier.fillMaxWidth().clickable { set(!on) }.padding(vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
-        Column(Modifier.weight(1f).padding(end = 12.dp)) {
-            Text(title)
-            detail?.let { Text(it, color = Muted, fontSize = 12.sp) }
+private fun Label(icon: ImageVector, title: String, detail: String, modifier: Modifier) {
+    Row(modifier, verticalAlignment = Alignment.CenterVertically) {
+        Box(Modifier.size(40.dp).clip(CircleShape).background(MaterialTheme.colorScheme.surfaceContainerHighest), contentAlignment = Alignment.Center) { Icon(icon, null, Modifier.size(22.dp), Accent) }
+        Column(Modifier.padding(start = 16.dp)) {
+            Text(title, fontSize = 16.sp)
+            Text(detail, color = Muted, fontSize = 13.sp, lineHeight = 19.sp)
         }
-        Switch(on, set)
+    }
+}
+
+@Composable
+private fun Item(icon: ImageVector, title: String, detail: String, enabled: Boolean = true, onClick: () -> Unit) =
+    Label(icon, title, detail, Modifier.fillMaxWidth().clickable(enabled, onClick = onClick).padding(16.dp, 12.dp))
+
+@Composable
+private fun Toggle(icon: ImageVector, title: String, detail: String, on: Boolean, set: (Boolean) -> Unit) {
+    Row(Modifier.fillMaxWidth().toggleable(on, role = Role.Switch, onValueChange = set).padding(16.dp, 12.dp), verticalAlignment = Alignment.CenterVertically) {
+        Label(icon, title, detail, Modifier.weight(1f).padding(end = 12.dp))
+        Switch(on, null, thumbContent = if (on) ({ Icon(Icons.Default.Check, null, Modifier.size(16.dp)) }) else null)
     }
 }

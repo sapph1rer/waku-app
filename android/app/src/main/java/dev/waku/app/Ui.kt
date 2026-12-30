@@ -2,10 +2,15 @@ package dev.waku.app
 
 import android.content.Context
 import kotlinx.coroutines.async
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.CoroutineScope
+import androidx.compose.animation.AnimatedVisibilityScope
+import androidx.compose.animation.SharedTransitionScope
 import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
@@ -18,17 +23,24 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.CloudOff
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.composed
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.Font
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -40,19 +52,49 @@ import coil3.network.httpHeaders
 import coil3.request.ImageRequest
 import kotlinx.coroutines.CancellationException
 
-val Accent = Color(0xFFEE5524)
-val Bg = Color(0xFF0C0C0E)
-val Panel = Color(0xFF1B1C20)
-val Muted = Color(0xFFA0A1A8)
+// Material You roles in one fixed palette: black, greys and orange
+val Accent = Color(0xFFFF7A3D)
+val OnAccent = Color(0xFF2B0E00)
+val Bg = Color(0xFF0E0E10)
+val Panel = Color(0xFF1C1C1F)
+val Muted = Color(0xFFAFAFB6)
+
+private val colors = darkColorScheme(
+    primary = Accent, onPrimary = OnAccent, primaryContainer = Color(0xFF5C2509), onPrimaryContainer = Color(0xFFFFDBCB),
+    secondary = Color(0xFFE6BEAD), onSecondary = Color(0xFF432A1E), secondaryContainer = Color(0xFF43291D), onSecondaryContainer = Color(0xFFFFDBCB),
+    tertiary = Color(0xFFC8C6CA), onTertiary = Color(0xFF303033), tertiaryContainer = Color(0xFF39393D), onTertiaryContainer = Color(0xFFE5E1E6),
+    background = Bg, onBackground = Color(0xFFEDEDEF), surface = Bg, onSurface = Color(0xFFEDEDEF), surfaceVariant = Color(0xFF2B2B2F), onSurfaceVariant = Muted,
+    surfaceContainerLowest = Color(0xFF09090A), surfaceContainerLow = Color(0xFF161618), surfaceContainer = Panel,
+    surfaceContainerHigh = Color(0xFF26262A), surfaceContainerHighest = Color(0xFF313136), outline = Color(0xFF75757C), outlineVariant = Color(0xFF3A3A3F),
+)
+private val shapes = Shapes(
+    extraSmall = RoundedCornerShape(12.dp), small = RoundedCornerShape(12.dp), medium = RoundedCornerShape(16.dp),
+    large = RoundedCornerShape(24.dp), extraLarge = RoundedCornerShape(28.dp),
+)
+
+// Mitr is drawn heavier than most fonts: one step lighter than asked for looks right
+private val mitr = FontFamily(
+    Font(R.font.mitr_light, FontWeight.Normal), Font(R.font.mitr_regular, FontWeight.Medium),
+    Font(R.font.mitr_medium, FontWeight.SemiBold), Font(R.font.mitr_semibold, FontWeight.Bold),
+)
+private val type = Typography(fontFamily = mitr)
+
+@OptIn(ExperimentalMaterial3ExpressiveApi::class)
+@Composable
+fun WakuTheme(content: @Composable () -> Unit) =
+    MaterialTheme(colorScheme = colors, shapes = shapes, typography = type, motionScheme = MotionScheme.expressive()) { Surface(Modifier.fillMaxSize(), content = content) }
+
+/** Set by WakuApp: lets a poster fly from the list it was tapped in to the series page. */
+val LocalShared = compositionLocalOf<SharedTransitionScope?> { null }
+val LocalPane = compositionLocalOf<AnimatedVisibilityScope?> { null }
 
 @Composable
-fun WakuTheme(content: @Composable () -> Unit) = MaterialTheme(
-    colorScheme = darkColorScheme(
-        primary = Accent, onPrimary = Color.White, background = Bg, surface = Bg, surfaceContainer = Color(0xFF141416),
-        surfaceContainerHigh = Panel, secondaryContainer = Color(0xFF3D1F17), onSecondaryContainer = Color.White,
-        onBackground = Color(0xFFF2F2F2), onSurface = Color(0xFFF2F2F2), onSurfaceVariant = Muted,
-    ),
-) { Surface(Modifier.fillMaxSize(), content = content) }
+fun Modifier.sharedPoster(key: String?): Modifier {
+    val shared = LocalShared.current ?: return this
+    val pane = LocalPane.current ?: return this
+    if (key == null) return this
+    return with(shared) { this@sharedPoster.sharedElement(rememberSharedContentState(key), pane, clipInOverlayDuringTransition = OverlayClip(RoundedCornerShape(16.dp))) }
+}
 
 /** Press: shrink a little and spring back. */
 fun Modifier.bounceClick(onClick: () -> Unit): Modifier = composed {
@@ -62,11 +104,16 @@ fun Modifier.bounceClick(onClick: () -> Unit): Modifier = composed {
     graphicsLayer { scaleX = scale; scaleY = scale }.clickable(source, null, onClick = onClick)
 }
 
-/** Fade and slide up, for the first screenful only: further down it would leave gaps while scrolling. */
+/** Fade and slide up, once and for the first screenful only: further down it would leave gaps while scrolling. */
 fun Modifier.appear(index: Int): Modifier = composed {
-    val a = remember { Animatable(if (index < 9) 0f else 1f) }
-    LaunchedEffect(Unit) { a.animateTo(1f, tween(250, delayMillis = if (index < 9) index * 25 else 0)) }
-    graphicsLayer { alpha = a.value; translationY = (1f - a.value) * 40f }
+    var seen by rememberSaveable { mutableStateOf(index >= 9) }
+    val a = remember { Animatable(if (seen) 1f else 0f) }
+    LaunchedEffect(Unit) {
+        if (seen) return@LaunchedEffect
+        seen = true
+        a.animateTo(1f, tween(320, delayMillis = index * 35, easing = FastOutSlowInEasing))
+    }
+    graphicsLayer { alpha = a.value; translationY = (1f - a.value) * 60f }
 }
 
 fun Modifier.shimmer(): Modifier = composed {
@@ -75,30 +122,48 @@ fun Modifier.shimmer(): Modifier = composed {
     background(Panel.copy(alpha = a))
 }
 
-/** A picture from an anime site (some refuse requests without their own Referer). */
+/** A picture from an anime site (some refuse requests without their own Referer). A tiny [size] stretched out is a blur that costs the GPU nothing. */
 @Composable
-fun Poster(url: String?, modifier: Modifier, scale: ContentScale = ContentScale.Crop) {
+fun Poster(url: String?, modifier: Modifier, scale: ContentScale = ContentScale.Crop, size: Int? = null) {
     val context = LocalContext.current
     val request = remember(url) {
         ImageRequest.Builder(context).data(url).apply {
             if (url != null) httpHeaders(NetworkHeaders.Builder().set("Referer", url.split('/').take(3).joinToString("/") + "/").build())
+            if (size != null) size(size).memoryCacheKey("$url $size") // its own entry: the sharp copy stays cached
         }.build()
     }
     AsyncImage(request, null, modifier.background(Panel), contentScale = scale)
 }
 
 @Composable
-fun PosterCard(title: String, poster: String?, modifier: Modifier = Modifier, badge: String? = null, progress: Float? = null, onClick: () -> Unit) {
+fun PosterCard(title: String, poster: String?, modifier: Modifier = Modifier, badge: String? = null, shared: String? = null, onClick: () -> Unit) {
     Column(modifier.bounceClick(onClick)) {
-        Box(Modifier.fillMaxWidth().aspectRatio(0.7f).clip(RoundedCornerShape(10.dp))) {
-            Poster(poster, Modifier.fillMaxSize())
-            if (!badge.isNullOrBlank()) Text(
-                badge, fontSize = 10.sp, color = Color.White, fontWeight = FontWeight.Bold, maxLines = 1,
-                modifier = Modifier.padding(6.dp).clip(RoundedCornerShape(4.dp)).background(Accent).padding(horizontal = 6.dp),
-            )
-            if (progress != null) LinearProgressIndicator({ progress }, Modifier.fillMaxWidth().height(4.dp).align(Alignment.BottomCenter))
+        Box(Modifier.fillMaxWidth().aspectRatio(0.7f)) {
+            Poster(poster, Modifier.sharedPoster(shared).fillMaxSize().clip(RoundedCornerShape(16.dp)))
+            if (!badge.isNullOrBlank()) Pill(badge, Modifier.padding(8.dp), Color(0xCC0E0E10), Color.White)
         }
-        Text(title, fontSize = 12.sp, lineHeight = 16.sp, minLines = 2, maxLines = 2, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(top = 4.dp))
+        Text(title, fontSize = 13.sp, lineHeight = 18.sp, minLines = 2, maxLines = 2, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(horizontal = 2.dp, vertical = 6.dp))
+    }
+}
+
+/** A small fact on a rounded background. */
+@Composable
+fun Pill(text: String, modifier: Modifier = Modifier, color: Color = MaterialTheme.colorScheme.surfaceContainerHigh, content: Color = MaterialTheme.colorScheme.onSurface) =
+    Text(
+        text, fontSize = 11.sp, lineHeight = 16.sp, color = content, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis,
+        modifier = modifier.clip(CircleShape).background(color).padding(horizontal = 9.dp, vertical = 3.dp),
+    )
+
+/** An empty or failed screen: what it is, why, and what to do. */
+@Composable
+fun Empty(icon: ImageVector, title: String, text: String, action: String? = null, onAction: () -> Unit = {}) {
+    Column(Modifier.fillMaxWidth().padding(32.dp).appear(0), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        Box(Modifier.size(88.dp).clip(RoundedCornerShape(28.dp)).background(MaterialTheme.colorScheme.primaryContainer), contentAlignment = Alignment.Center) {
+            Icon(icon, null, Modifier.size(40.dp), MaterialTheme.colorScheme.onPrimaryContainer)
+        }
+        Text(title, fontSize = 18.sp, fontWeight = FontWeight.SemiBold, textAlign = TextAlign.Center)
+        Text(text, color = Muted, fontSize = 14.sp, lineHeight = 21.sp, textAlign = TextAlign.Center, maxLines = 6, overflow = TextOverflow.Ellipsis)
+        if (action != null) FilledTonalButton(onAction) { Text(action) }
     }
 }
 
@@ -136,7 +201,9 @@ object ListStatus {
 fun friendly(raw: String): String {
     val t = raw.lowercase()
     return when {
-        "unable to resolve" in t || "no address" in t || "dns" in t || "network is unreachable" in t -> "ไม่มีอินเทอร์เน็ต ตรวจสอบการเชื่อมต่อแล้วลองใหม่"
+        "cf-cancelled" in t -> "ยังไม่ได้ยืนยัน Cloudflare ของเว็บนี้ กดลองใหม่เพื่อยืนยัน หรือเลือกแหล่งอื่น"
+        "cf-timeout" in t || "cf-background" in t -> "การตรวจสอบ Cloudflare ยังไม่ผ่าน กดลองใหม่ หรือเลือกแหล่งอื่น"
+        "unable to resolve" in t || "no address" in t || "dns" in t || "err_internet_disconnected" in t || "err_name_not_resolved" in t || "network is unreachable" in t -> "ไม่มีอินเทอร์เน็ต ตรวจสอบการเชื่อมต่อแล้วลองใหม่"
         "timed out" in t || "timeout" in t || "error sending request" in t -> "เว็บตอบช้าหรือเชื่อมต่อไม่ได้ ลองใหม่อีกครั้ง หรือลองแหล่งอื่น"
         "404" in t -> "ไม่พบหน้านี้ เว็บอาจลบหรือย้ายไปแล้ว ลองแหล่งอื่น"
         "403" in t || "cloudflare" in t || "challenge" in t -> "เว็บกันการเข้าถึงอยู่ ลองใหม่ภายหลัง หรือลองแหล่งอื่น"
@@ -147,12 +214,8 @@ fun friendly(raw: String): String {
 }
 
 @Composable
-fun Message(text: String, retry: (() -> Unit)? = null) {
-    Column(Modifier.fillMaxWidth().padding(32.dp), horizontalAlignment = Alignment.CenterHorizontally) {
-        Text(friendly(text), color = Muted, textAlign = TextAlign.Center, maxLines = 6, overflow = TextOverflow.Ellipsis)
-        if (retry != null) TextButton(retry) { Text("ลองใหม่") }
-    }
-}
+fun Message(text: String, retry: (() -> Unit)? = null) =
+    Empty(Icons.Outlined.CloudOff, "โหลดไม่สำเร็จ", friendly(text), if (retry != null) "ลองใหม่" else null) { Verify.retry(); retry?.invoke() }
 
 /** The result of a background call: loading (null), a value or an error; `retry` runs it again. */
 class Load<T>(val value: Result<T>?, val retry: () -> Unit)
@@ -169,7 +232,7 @@ private fun fetch(key: String, block: suspend () -> Any): Deferred<Result<Any>> 
         val r = runCatching { block() }
         r.getOrNull()?.let {
             cache[key] = it
-            DataCache.write(key, it)
+            launch(Dispatchers.IO) { DataCache.write(key, it) } // not on the main thread: screens are often still sliding in
         }
         running.remove(key)
         r
@@ -186,10 +249,14 @@ fun prefetch(key: String, block: suspend () -> Any) {
 fun <T : Any> load(key: String, block: suspend () -> T): Load<T> {
     var attempt by remember(key) { mutableIntStateOf(0) }
     @Suppress("UNCHECKED_CAST")
-    var value by remember(key) { mutableStateOf(((cache[key] ?: DataCache.read(key)) as T?)?.let { Result.success(it) }) }
+    var value by remember(key) { mutableStateOf((cache[key] as T?)?.let { Result.success(it) }) }
     LaunchedEffect(key, attempt) {
+        val fresh = if (cache[key] == null) fetch(key, block) else null
+        // the saved copy meanwhile; read off the main thread, or the screen stutters as it opens
         @Suppress("UNCHECKED_CAST")
-        val r = (cache[key]?.let { Result.success(it) } ?: fetch(key, block).await()) as Result<T>
+        if (value == null) (withContext(Dispatchers.IO) { DataCache.read(key) } as T?)?.let { value = Result.success(it) }
+        @Suppress("UNCHECKED_CAST")
+        val r = (cache[key]?.let { Result.success(it) } ?: (fresh ?: fetch(key, block)).await()) as Result<T>
         // offline: keep showing the saved one
         if (r.isSuccess || value == null) value = r
     }

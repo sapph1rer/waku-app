@@ -19,6 +19,10 @@ pub struct SiteProfile {
     pub latest_paths: Vec<String>,
     /// `{q}` is replaced by the url-encoded query.
     pub search_path: String,
+    /// Path of a search that is a form POST, with the field that holds the query ("/query/ query"); wins over `search_path`.
+    pub search_post: String,
+    /// Page N of the listing when it is not `<path>page/N/` ("/?page={n}").
+    pub page_path: String,
     /// Regex on the decoded URL path of a series page ("" = heuristic).
     pub series_path: String,
     /// Regex on the decoded URL path of an episode page ("" = heuristic).
@@ -49,6 +53,8 @@ impl Default for SiteProfile {
             note: String::new(),
             latest_paths: vec!["/".into()],
             search_path: "/?s={q}".into(),
+            search_post: String::new(),
+            page_path: String::new(),
             series_path: String::new(),
             episode_path: String::new(),
             card_selector: String::new(),
@@ -71,6 +77,42 @@ pub struct SourcesFile {
     pub revision: u32,
     #[serde(default)]
     pub source: Vec<SiteProfile>,
+    /// names of the same show, one row each: what people type (Thai) and what the sites list it under
+    #[serde(default)]
+    pub aliases: Vec<Vec<String>>,
+}
+
+/// The rows of `text` (a sources file) plus the built-in ones (a file edited by hand may have none).
+pub fn aliases(text: &str) -> Vec<Vec<String>> {
+    let rows = |t: &str| toml::from_str::<SourcesFile>(t).map(|f| f.aliases).unwrap_or_default();
+    let mut all = rows(text);
+    if text != DEFAULT_SOURCES {
+        all.extend(rows(DEFAULT_SOURCES));
+    }
+    all
+}
+
+/// Other names of the show `query` asks for, those in Latin letters first; empty when no row fits.
+pub fn known_names(rows: &[Vec<String>], query: &str) -> Vec<String> {
+    use crate::text::{norm, score};
+    let q = norm(query);
+    let len = q.chars().count();
+    let fit = |name: &String| {
+        let n = norm(name);
+        let whole = q == n || q.starts_with(&format!("{n} "));
+        // a misspelling, not just a word the two have in common
+        let close = len >= 5 && len * 10 >= n.chars().count() * 7 && score(&q, &n).min(score(&n, &q)) >= 0.8;
+        if whole { 2.0 } else if close { score(&q, &n) } else { 0.0 }
+    };
+    let best = rows
+        .iter()
+        .map(|r| (r.iter().map(fit).fold(0.0, f32::max), r))
+        .filter(|x| x.0 > 0.0)
+        // the first of equals
+        .reduce(|a, b| if b.0 > a.0 { b } else { a });
+    let mut names: Vec<String> = best.map(|x| x.1.iter().filter(|n| norm(n) != q).cloned().collect()).unwrap_or_default();
+    names.sort_by_key(|n| !n.chars().next().is_some_and(|c| c.is_ascii()));
+    names
 }
 
 /// The `revision` of a sources file (0 = none / unreadable).
@@ -171,6 +213,10 @@ pub fn cache_dir() -> PathBuf {
 }
 
 pub fn sources_path() -> PathBuf {
+    // development: test the repository's rules without touching the installed app's copy
+    if let Some(p) = std::env::var_os("WAKU_SOURCES") {
+        return p.into();
+    }
     config_dir().join("sources.toml")
 }
 
@@ -208,8 +254,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn thai_nicknames() {
+        let rows = super::aliases(DEFAULT_SOURCES);
+        assert!(rows.len() > 50);
+        let first = |q: &str| super::known_names(&rows, q).first().cloned().unwrap_or_default();
+        assert_eq!(first("ฟรีเรน"), "Frieren");
+        assert_eq!(first("ฟรีเรน ภาค 2"), "Frieren");
+        assert_eq!(first("วันพีช"), "One Piece");
+        assert_eq!(first("วันพันช์แมน"), "One Punch Man");
+        assert_eq!(first("ดาบพิฆาตอสุร"), "Kimetsu no Yaiba"); // one letter off
+        assert_eq!(first("Attack on Titan"), "Shingeki no Kyojin");
+        assert_eq!(first("ดาบ"), "");
+        assert_eq!(first("Black Lagoon"), "");
+    }
+
+    #[test]
     fn revisions() {
-        assert_eq!(sources_revision(DEFAULT_SOURCES), 7);
+        assert_eq!(sources_revision(DEFAULT_SOURCES), 9);
         assert_eq!(sources_revision("[[source]]\nid='x'\nbase='https://x'"), 0);
         assert_eq!(text_hash("a\r\nb"), text_hash("a\nb"), "line endings do not count as an edit");
         assert!(sources_url("sapph1rer/waku-app/").ends_with("/sapph1rer/waku-app/main/crates/waku-core/sources.default.toml"));

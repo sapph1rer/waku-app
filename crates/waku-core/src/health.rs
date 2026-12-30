@@ -13,6 +13,16 @@ pub struct Host {
     pub fail: u32,
     pub last_ok: u64,
     pub last_fail: u64,
+    /// failures since it last worked
+    #[serde(default)]
+    pub streak: u32,
+}
+
+impl Host {
+    /// Did not work last time, and that was less than half an hour ago.
+    fn down(&self, now: u64) -> bool {
+        self.streak > 0 && now.saturating_sub(self.last_fail) < 1800
+    }
 }
 
 static HOSTS: Mutex<Option<HashMap<String, Host>>> = Mutex::new(None);
@@ -38,9 +48,11 @@ pub fn record(url: &str, ok: bool) {
         if ok {
             h.ok = h.ok.saturating_add(1);
             h.last_ok = now;
+            h.streak = 0;
         } else {
             h.fail = h.fail.saturating_add(1);
             h.last_fail = now;
+            h.streak = h.streak.saturating_add(1);
         }
         m.clone()
     });
@@ -73,8 +85,22 @@ pub fn source_score(id: &str) -> f32 {
     score(&format!("source://{id}"))
 }
 
+/// This source had no working server for the last episode tried, a short while ago.
+pub fn source_down(id: &str) -> bool {
+    let now = crate::store::now();
+    with(|m| m.get(&host_of(&format!("source://{id}"))).is_some_and(|h| h.down(now)))
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn down_for_a_while() {
+        let h = super::Host { fail: 1, last_fail: 10_000, streak: 1, ..Default::default() };
+        assert!(h.down(10_100));
+        assert!(!h.down(12_000));
+        assert!(!super::Host { streak: 0, ..h }.down(10_100));
+    }
+
     #[test]
     fn hosts_group_subdomains() {
         assert_eq!(super::host_of("https://a17.rukoluo.com/f/1/x.mp4"), "rukoluo.com");

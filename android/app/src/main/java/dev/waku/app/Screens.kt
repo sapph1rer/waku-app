@@ -6,6 +6,10 @@ import androidx.compose.ui.platform.LocalContext
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.*
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -26,6 +30,15 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.*
+import androidx.compose.material.icons.outlined.*
+import androidx.compose.material.icons.outlined.History
+import androidx.compose.material.icons.outlined.Settings
+import androidx.compose.material.icons.outlined.Share
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.semantics.Role
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -57,8 +70,9 @@ import java.util.Locale
 sealed interface Route {
     data object Tabs : Route
     data object Settings : Route
+    data object Scene : Route
     class Search(val query: String, val fallback: String? = null) : Route // not data: each visit starts fresh
-    data class Detail(val card: JSONObject) : Route
+    data class Detail(val card: JSONObject, val from: String? = null) : Route // from: the poster it opened from
     data class Play(val detail: JSONObject, val episodes: List<JSONObject>, val index: Int) : Route
 }
 
@@ -76,10 +90,14 @@ object Lib {
     }
 }
 
+private val season = Regex("(?i)[\\s:,-]*(season \\d+|\\d+(st|nd|rd|th) season)\\s*$")
+
 class Nav(val stack: MutableList<Route>) {
     fun go(r: Route) { stack.add(r) }
     fun back() { if (stack.size > 1) stack.removeAt(stack.lastIndex) }
-    fun open(card: JSONObject) = go(Route.Detail(card))
+    /** Looks a show up on the sites. Without its season: those words also fit every other show's second season. */
+    fun find(title: String, romaji: String?) = go(Route.Search(title.replace(season, "").ifBlank { title }, romaji?.replace(season, "")))
+    fun open(card: JSONObject, from: String? = null) = go(Route.Detail(card, from))
 }
 
 @Composable
@@ -105,49 +123,71 @@ fun WakuApp() {
         prefetch(SCHEDULE) { schedule() }
         prefetch("$BROWSE 1") { discover() }
     }
-    AnimatedContent(
+    SharedTransitionLayout { CompositionLocalProvider(LocalShared provides this) { AnimatedContent(
         nav.stack.size to nav.stack.last(),
         transitionSpec = {
             val dir = if (targetState.first >= initialState.first) 1 else -1
-            (fadeIn(tween(250)) + slideInHorizontally(tween(300)) { dir * it / 5 }) togetherWith fadeOut(tween(180))
+            (fadeIn(tween(280, 60)) + slideInHorizontally(tween(380, easing = FastOutSlowInEasing)) { dir * it / 8 }) togetherWith fadeOut(tween(220))
         },
         contentKey = { it.first },
         label = "nav",
     ) { (level, route) ->
-        state.SaveableStateProvider("$level ${route.hashCode()}") {
+        CompositionLocalProvider(LocalPane provides this) { state.SaveableStateProvider("$level ${route.hashCode()}") {
             when (route) {
                 Route.Tabs -> Tabs(nav)
                 Route.Settings -> SettingsScreen(nav)
+                Route.Scene -> SceneScreen(nav)
                 is Route.Search -> SearchScreen(nav, route)
-                is Route.Detail -> DetailScreen(nav, route.card)
+                is Route.Detail -> DetailScreen(nav, route.card, route.from)
                 is Route.Play -> PlayerScreen(nav, route)
             }
-        }
-    }
+        } }
+    } } }
+    VerifyScreen()
 }
+
+private class TabInfo(val name: String, val about: String, val icon: ImageVector, val selected: ImageVector)
+private val tabs = listOf(
+    TabInfo("หน้าแรก", "", Icons.Outlined.Home, Icons.Filled.Home),
+    TabInfo("สำรวจ", "หาเรื่องใหม่จากความนิยม แนว และปี", Icons.Outlined.Explore, Icons.Filled.Explore),
+    TabInfo("รายการ", "เรื่องที่คุณบันทึกไว้", Icons.Outlined.Bookmarks, Icons.Filled.Bookmarks),
+    TabInfo("ประวัติ", "แตะเพื่อดูต่อจากที่ค้างไว้", Icons.Outlined.History, Icons.Filled.History),
+    TabInfo("ตารางฉาย", "ตอนใหม่ใน 7 วันข้างหน้า ตามเวลาของเครื่อง", Icons.Outlined.CalendarMonth, Icons.Filled.CalendarMonth),
+)
 
 @Composable
 private fun Tabs(nav: Nav) {
     var tab by rememberSaveable { mutableIntStateOf(0) }
+    BackHandler(tab != 0) { tab = 0 }
     val holder = rememberSaveableStateHolder()
-    val tabs = listOf(
-        "Home" to Icons.Default.Home, "Browse" to Icons.Default.Explore, "My List" to Icons.Default.Bookmark,
-        "History" to Icons.Default.History, "On Air" to Icons.Default.CalendarMonth,
-    )
     Scaffold(bottomBar = {
-        NavigationBar {
-            tabs.forEachIndexed { i, (name, icon) ->
-                NavigationBarItem(tab == i, { tab = i }, { Icon(icon, name) }, label = { Text(name, maxLines = 1, fontSize = 11.sp) })
+        NavigationBar(containerColor = MaterialTheme.colorScheme.surfaceContainerLow) {
+            tabs.forEachIndexed { i, t ->
+                val on = tab == i
+                val scale by animateFloatAsState(if (on) 1.12f else 1f, spring(0.45f, 500f), label = "icon")
+                NavigationBarItem(
+                    on, { tab = i }, { Icon(if (on) t.selected else t.icon, null, Modifier.graphicsLayer { scaleX = scale; scaleY = scale }) },
+                    label = { Text(t.name, maxLines = 1, fontSize = 11.sp, fontWeight = if (on) FontWeight.Bold else FontWeight.Normal) },
+                )
             }
         }
     }) { pad ->
-        Crossfade(tab, Modifier.padding(pad), label = "tab") { t ->
+        AnimatedContent(tab, Modifier.padding(pad), transitionSpec = {
+            val dir = if (targetState > initialState) 1 else -1
+            (fadeIn(tween(240, 60)) + slideInHorizontally(tween(340, easing = FastOutSlowInEasing)) { dir * it / 12 }) togetherWith fadeOut(tween(120))
+        }, label = "tab") { t ->
             holder.SaveableStateProvider(t) {
                 Column(Modifier.fillMaxSize()) {
-                    Row(Modifier.fillMaxWidth().padding(start = 16.dp, end = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-                        Text(if (t == 0) "Waku" else tabs[t].first, fontSize = 24.sp, fontWeight = FontWeight.Bold, color = if (t == 0) Accent else Color.Unspecified, modifier = Modifier.weight(1f))
-                        IconButton({ nav.go(Route.Search("")) }) { Icon(Icons.Default.Search, "ค้นหา") }
-                        IconButton({ nav.go(Route.Settings) }) { Icon(Icons.Default.Settings, "ตั้งค่า") }
+                    Row(Modifier.fillMaxWidth().padding(start = 20.dp, end = 8.dp, top = 8.dp, bottom = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f)) {
+                            if (t == 0) Text("Waku", fontSize = 30.sp, lineHeight = 36.sp, fontWeight = FontWeight.Black, color = Accent)
+                            else {
+                                Text(tabs[t].name, fontSize = 28.sp, lineHeight = 36.sp, fontWeight = FontWeight.Bold)
+                                Text(tabs[t].about, color = Muted, fontSize = 13.sp)
+                            }
+                        }
+                        if (t != 0) IconButton({ nav.go(Route.Search("")) }) { Icon(Icons.Default.Search, "ค้นหา") }
+                        IconButton({ nav.go(Route.Settings) }) { Icon(Icons.Outlined.Settings, "ตั้งค่า") }
                     }
                     when (t) {
                         0 -> Home(nav)
@@ -162,6 +202,23 @@ private fun Tabs(nav: Nav) {
     }
 }
 
+/** Looks like the search field; opens the search page. */
+@Composable
+private fun SearchPill(nav: Nav) {
+    Surface(
+        { nav.go(Route.Search("")) }, Modifier.fillMaxWidth().padding(horizontal = 16.dp).height(56.dp),
+        shape = CircleShape, color = MaterialTheme.colorScheme.surfaceContainerHigh,
+    ) {
+        Row(Modifier.padding(start = 18.dp, end = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+            Icon(Icons.Default.Search, null, tint = Muted)
+            Text("ชื่อไทย อังกฤษ หรือโรมาจิ", color = Muted, modifier = Modifier.weight(1f).padding(horizontal = 14.dp), maxLines = 1)
+            IconButton({ nav.go(Route.Scene) }) { Icon(Icons.Outlined.ImageSearch, "ค้นหาด้วยรูป", tint = Accent) }
+        }
+    }
+}
+
+private val card = 124.dp
+
 @Composable
 private fun Home(nav: Nav) {
     val context = LocalContext.current
@@ -172,20 +229,19 @@ private fun Home(nav: Nav) {
         sources.value?.exceptionOrNull()?.let { Message(it.message ?: "", sources.retry) }
         return
     }
-    LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 16.dp)) {
+    LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 24.dp)) {
+        item("search") { SearchPill(nav) }
         list.firstOrNull()?.let { s -> item("hero") { Hero(nav, s.getString("id")) } }
-        if (NewEps.fresh.isNotEmpty()) item("fresh") {
-            Section("ตอนใหม่ล่าสุด") {
-                items(NewEps.fresh, key = { it.first.getString("url") }) { (card, ep) ->
-                    PosterCard(card.getString("title"), card.str("poster"), Modifier.width(112.dp).animateItem(), "ตอน $ep ใหม่") { nav.open(card) }
-                }
+        if (Lib.history.isNotEmpty()) item("continue") {
+            Section("ดูต่อ", "กลับไปที่ตอนล่าสุดของคุณ") {
+                items(Lib.history.take(15), key = { it.getJSONObject("card").getString("url") }) { h -> ContinueCard(nav, h, Modifier.animateItem()) }
             }
         }
-        if (Lib.history.isNotEmpty()) item("continue") {
-            Section("ดูต่อ") {
-                items(Lib.history.take(15), key = { it.getJSONObject("card").getString("url") }) { h ->
-                    val card = h.getJSONObject("card")
-                    PosterCard(card.getString("title"), card.str("poster"), Modifier.width(112.dp).animateItem(), h.str("ep_label"), Lib.fraction(h.getString("ep_url"))) { nav.open(card) }
+        if (NewEps.fresh.isNotEmpty()) item("fresh") {
+            Section("ตอนใหม่ในรายการของคุณ", "เรื่องที่บันทึกไว้และเพิ่งมีตอนเพิ่ม") {
+                items(NewEps.fresh, key = { it.first.getString("url") }) { (c, ep) ->
+                    val key = "fresh ${c.getString("url")}"
+                    PosterCard(c.getString("title"), c.str("poster"), Modifier.width(card).animateItem(), "ตอน $ep ใหม่", key) { nav.open(c, key) }
                 }
             }
         }
@@ -193,13 +249,14 @@ private fun Home(nav: Nav) {
             val id = s.getString("id")
             val latest = load("latest $id") { Core.list("latest", "source" to id, "page" to 1) }
             val cards = latest.value?.getOrNull()
-            Section(s.getString("name")) {
+            Section(s.getString("name"), if (latest.value?.isFailure == true) "เว็บนี้ไม่ตอบในตอนนี้" else "อัปเดตล่าสุดจากเว็บนี้") {
                 if (cards != null) itemsIndexed(cards) { i, c ->
-                    PosterCard(c.getString("title"), c.str("poster"), Modifier.width(112.dp).appear(i), c.str("badge")) { nav.open(c) }
+                    val key = "$id $i ${c.getString("url")}"
+                    PosterCard(c.getString("title"), c.str("poster"), Modifier.width(card).appear(i), c.str("badge"), key) { nav.open(c, key) }
                 } else if (latest.value == null) items(5) {
-                    Box(Modifier.width(112.dp).aspectRatio(0.7f).clip(RoundedCornerShape(10.dp)).shimmer())
+                    Box(Modifier.width(card).aspectRatio(0.7f).clip(RoundedCornerShape(16.dp)).shimmer())
                 } else item {
-                    Message("โหลดไม่ได้", latest.retry)
+                    FilledTonalButton({ Verify.retry(); latest.retry() }) { Icon(Icons.Default.Refresh, null, Modifier.size(18.dp)); Text("ลองใหม่", Modifier.padding(start = 8.dp)) }
                 }
             }
         }
@@ -207,17 +264,39 @@ private fun Home(nav: Nav) {
 }
 
 @Composable
-private fun Section(title: String, content: LazyListScope.() -> Unit) {
-    Text(title, fontSize = 17.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(start = 16.dp, top = 16.dp, bottom = 8.dp))
-    LazyRow(contentPadding = PaddingValues(horizontal = 16.dp), horizontalArrangement = Arrangement.spacedBy(10.dp), content = content)
+private fun ContinueCard(nav: Nav, h: JSONObject, modifier: Modifier) {
+    val c = h.getJSONObject("card")
+    val key = "continue ${c.getString("url")}"
+    val seen = Lib.fraction(h.getString("ep_url"))
+    Row(
+        modifier.width(284.dp).bounceClick { nav.open(c, key) }.clip(MaterialTheme.shapes.large).background(MaterialTheme.colorScheme.surfaceContainer).padding(10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Poster(c.str("poster"), Modifier.width(72.dp).aspectRatio(0.7f).sharedPoster(key).clip(RoundedCornerShape(16.dp)))
+        Column(Modifier.weight(1f).padding(start = 14.dp, end = 6.dp)) {
+            Text(c.getString("title"), fontSize = 14.sp, lineHeight = 20.sp, fontWeight = FontWeight.Medium, maxLines = 2, overflow = TextOverflow.Ellipsis)
+            Text(h.optString("ep_label"), color = Accent, fontSize = 12.sp, modifier = Modifier.padding(top = 2.dp, bottom = 8.dp), maxLines = 1, overflow = TextOverflow.Ellipsis)
+            LinearProgressIndicator({ seen ?: 0f }, Modifier.fillMaxWidth())
+        }
+    }
+}
+
+@Composable
+private fun Section(title: String, about: String, content: LazyListScope.() -> Unit) {
+    Column(Modifier.padding(start = 20.dp, end = 20.dp, top = 28.dp, bottom = 12.dp)) {
+        Text(title, fontSize = 20.sp, lineHeight = 26.sp, fontWeight = FontWeight.Bold)
+        Text(about, color = Muted, fontSize = 13.sp)
+    }
+    LazyRow(contentPadding = PaddingValues(horizontal = 16.dp), horizontalArrangement = Arrangement.spacedBy(12.dp), content = content)
 }
 
 @Composable
 private fun Hero(nav: Nav, source: String) {
     val latest = load("latest $source") { Core.list("latest", "source" to source, "page" to 1) }
     val cards = latest.value?.getOrNull()?.take(6)
+    val shape = MaterialTheme.shapes.extraLarge
     if (cards.isNullOrEmpty()) {
-        if (latest.value == null) Box(Modifier.fillMaxWidth().height(260.dp).shimmer())
+        if (latest.value == null) Box(Modifier.fillMaxWidth().padding(16.dp).height(236.dp).clip(shape).shimmer())
         return
     }
     // endless in both directions: no long scroll back from the last card to the first
@@ -229,40 +308,59 @@ private fun Hero(nav: Nav, source: String) {
     LaunchedEffect(pager.settledPage, dragged) {
         if (dragged) return@LaunchedEffect
         delay(5000)
-        pager.animateScrollToPage(pager.currentPage + 1, animationSpec = tween(700))
+        pager.animateScrollToPage(pager.currentPage + 1, animationSpec = tween(700, easing = FastOutSlowInEasing))
     }
-    HorizontalPager(pager, Modifier.fillMaxWidth().height(260.dp)) { n ->
+    HorizontalPager(pager, Modifier.fillMaxWidth().padding(top = 16.dp).height(236.dp), contentPadding = PaddingValues(horizontal = 16.dp), pageSpacing = 10.dp) { n ->
         val c = cards[n % cards.size]
-        val i = n
+        val key = "hero $n"
         // no press-and-shrink here: it flickers when a swipe starts
-        Box(Modifier.fillMaxSize().clipToBounds().clickable { nav.open(c) }) {
+        Box(Modifier.fillMaxSize().clip(shape).background(Panel).clickable { nav.open(c, key) }) {
             // slight parallax while swiping
             Poster(c.str("poster"), Modifier.fillMaxSize().graphicsLayer {
-                translationX = (pager.currentPage - i + pager.currentPageOffsetFraction) * size.width * 0.35f
-                alpha = 0.55f
-            })
-            Box(Modifier.fillMaxSize().background(Brush.verticalGradient(listOf(Color.Transparent, Bg))))
-            Row(Modifier.align(Alignment.BottomStart).padding(16.dp), verticalAlignment = Alignment.Bottom) {
-                Poster(c.str("poster"), Modifier.width(100.dp).aspectRatio(0.7f).clip(RoundedCornerShape(8.dp)))
-                Column(Modifier.padding(start = 12.dp)) {
-                    Text(c.getString("title"), fontSize = 18.sp, fontWeight = FontWeight.Bold, maxLines = 3, overflow = TextOverflow.Ellipsis)
-                    c.str("badge")?.let { Text(it, color = Accent, fontSize = 13.sp) }
+                translationX = (pager.currentPage - n + pager.currentPageOffsetFraction) * size.width * 0.35f
+                alpha = 0.5f
+            }, size = 24)
+            Box(Modifier.fillMaxSize().background(Brush.horizontalGradient(listOf(Color(0x330E0E10), Color(0xE60E0E10)))))
+            Row(Modifier.fillMaxSize().padding(18.dp), verticalAlignment = Alignment.CenterVertically) {
+                Poster(c.str("poster"), Modifier.fillMaxHeight().aspectRatio(0.7f).sharedPoster(key).clip(RoundedCornerShape(16.dp)))
+                Column(Modifier.padding(start = 18.dp).weight(1f), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Pill(c.str("badge") ?: "มาใหม่", color = MaterialTheme.colorScheme.primaryContainer, content = MaterialTheme.colorScheme.onPrimaryContainer)
+                    Text(c.getString("title"), fontSize = 18.sp, lineHeight = 25.sp, fontWeight = FontWeight.Bold, maxLines = 3, overflow = TextOverflow.Ellipsis)
+                    Row(Modifier.clip(CircleShape).background(Accent).padding(start = 10.dp, end = 16.dp, top = 7.dp, bottom = 7.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Icon(Icons.Default.PlayArrow, null, Modifier.size(20.dp), OnAccent)
+                        Text("ดูเรื่องนี้", color = OnAccent, fontSize = 13.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(start = 4.dp))
+                    }
                 }
             }
+        }
+    }
+    Row(Modifier.fillMaxWidth().padding(top = 12.dp), Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally)) {
+        repeat(cards.size) { i ->
+            val on = pager.currentPage % cards.size == i
+            val width by animateDpAsState(if (on) 22.dp else 6.dp, spring(0.6f, 400f), label = "dot")
+            Box(Modifier.size(width, 6.dp).clip(CircleShape).background(if (on) Accent else MaterialTheme.colorScheme.surfaceContainerHighest))
         }
     }
 }
 
 private val grid = GridCells.Adaptive(105.dp)
-private val gridPad = PaddingValues(12.dp)
-private val gap = Arrangement.spacedBy(10.dp)
+private val gridPad = PaddingValues(16.dp)
+private val gap = Arrangement.spacedBy(12.dp)
 
 @Composable
-private fun SearchField(text: String, onChange: (String) -> Unit, onSearch: () -> Unit, modifier: Modifier = Modifier) {
+private fun SearchField(text: String, hint: String, onChange: (String) -> Unit, onSearch: () -> Unit, modifier: Modifier = Modifier, onImage: (() -> Unit)? = null) {
     val focus = LocalFocusManager.current
-    OutlinedTextField(
-        text, { if (!Share.offer(it)) onChange(it) }, modifier, singleLine = true, placeholder = { Text("ค้นหาอนิเมะ…") },
-        shape = RoundedCornerShape(24.dp), leadingIcon = { Icon(Icons.Default.Search, null) },
+    val fill = MaterialTheme.colorScheme.surfaceContainerHigh
+    TextField(
+        text, { if (!Share.offer(it)) onChange(it) }, modifier, singleLine = true, placeholder = { Text(hint, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+        shape = CircleShape, leadingIcon = { Icon(Icons.Default.Search, null) },
+        trailingIcon = {
+            if (text.isNotEmpty()) IconButton({ onChange("") }) { Icon(Icons.Default.Close, "ล้างข้อความ") }
+            else if (onImage != null) IconButton(onImage) { Icon(Icons.Outlined.ImageSearch, "ค้นหาด้วยรูป", tint = Accent) }
+        },
+        colors = TextFieldDefaults.colors(
+            focusedContainerColor = fill, unfocusedContainerColor = fill, focusedIndicatorColor = Color.Transparent, unfocusedIndicatorColor = Color.Transparent,
+        ),
         keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
         keyboardActions = KeyboardActions(onSearch = { focus.clearFocus(); onSearch() }),
     )
@@ -273,25 +371,46 @@ private fun SearchScreen(nav: Nav, route: Route.Search) {
     var text by rememberSaveable { mutableStateOf(route.query) }
     var query by rememberSaveable { mutableStateOf(route.query) }
     val context = LocalContext.current
-    LaunchedEffect(Unit) { if (route.query.isNotEmpty()) SearchHistory.add(context, route.query) }
+    val focus = remember { FocusRequester() }
+    LaunchedEffect(Unit) { if (route.query.isNotEmpty()) SearchHistory.add(context, route.query) else if (query.isEmpty()) focus.requestFocus() }
     Column(Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding()) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
+        Row(Modifier.padding(vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
             IconButton({ nav.back() }) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "กลับ") }
-            SearchField(text, { text = it }, { query = text.trim(); if (query.isNotEmpty()) SearchHistory.add(context, query) }, Modifier.weight(1f).padding(end = 12.dp))
+            SearchField(
+                text, "ชื่อไทย อังกฤษ หรือโรมาจิ", { text = it }, { query = text.trim(); if (query.isNotEmpty()) SearchHistory.add(context, query) },
+                Modifier.weight(1f).padding(end = 16.dp).focusRequester(focus),
+            ) { nav.go(Route.Scene) }
         }
         // typing (or nothing asked yet): earlier searches that fit, instead of results
         if (query.isEmpty() || text.trim() != query) {
             var history by remember { mutableStateOf(SearchHistory.all(context)) }
             val fits = history.filter { text.isBlank() || it.contains(text.trim(), ignoreCase = true) }
-            Column(Modifier.padding(horizontal = 16.dp)) {
-                if (history.isNotEmpty() && text.isBlank()) Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                    Text("ค้นหาล่าสุด", color = Muted, fontSize = 13.sp, modifier = Modifier.weight(1f))
-                    TextButton({ SearchHistory.clear(context); history = emptyList() }) { Text("ล้าง") }
+            LazyColumn(contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                if (text.isBlank()) item("image") {
+                    Row(
+                        Modifier.fillMaxWidth().bounceClick { nav.go(Route.Scene) }.clip(MaterialTheme.shapes.large).background(MaterialTheme.colorScheme.secondaryContainer).padding(16.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Icon(Icons.Outlined.ImageSearch, null, Modifier.size(32.dp), Accent)
+                        Column(Modifier.padding(start = 16.dp)) {
+                            Text("ไม่รู้ชื่อเรื่อง?", fontWeight = FontWeight.SemiBold)
+                            Text("ใช้ภาพแคปจากอนิเมะหาว่าเป็นเรื่องอะไร ตอนไหน", color = Muted, fontSize = 13.sp)
+                        }
+                    }
                 }
-                fits.forEach { h ->
-                    Row(Modifier.fillMaxWidth().clickable { text = h; query = h; SearchHistory.add(context, h) }.padding(vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
-                        Icon(Icons.Default.History, null, tint = Muted, modifier = Modifier.size(18.dp))
-                        Text(h, modifier = Modifier.padding(start = 12.dp))
+                if (history.isNotEmpty() && text.isBlank()) item("head") {
+                    Row(Modifier.fillMaxWidth().padding(top = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Text("ค้นหาล่าสุด", fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
+                        TextButton({ SearchHistory.clear(context); history = emptyList() }) { Text("ล้าง") }
+                    }
+                }
+                items(fits, key = { "h $it" }) { h ->
+                    Row(
+                        Modifier.fillMaxWidth().animateItem().clip(CircleShape).clickable { text = h; query = h; SearchHistory.add(context, h) }.padding(horizontal = 12.dp, vertical = 14.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Icon(Icons.Outlined.History, null, tint = Muted, modifier = Modifier.size(20.dp))
+                        Text(h, modifier = Modifier.padding(start = 16.dp), maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
                 }
             }
@@ -300,13 +419,20 @@ private fun SearchScreen(nav: Nav, route: Route.Search) {
         var attempt by remember { mutableIntStateOf(0) }
         val found = remember(query, attempt) { Search(query, route.fallback?.takeIf { query == route.query }) }
         LaunchedEffect(found) { found.run() }
-        if (found.busy) LinearProgressIndicator(Modifier.fillMaxWidth())
-        found.other?.let { Text("ค้นด้วยชื่อ \"$it\" ด้วย", color = Muted, fontSize = 12.sp, modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp)) }
-        if (!found.busy && found.cards.isEmpty()) Message("ไม่พบ \"$query\" — ลองพิมพ์ชื่อสั้นลง หรือชื่ออังกฤษ/โรมาจิ") { attempt++ }
+        if (found.busy) {
+            LinearProgressIndicator(Modifier.fillMaxWidth())
+            Text(Verify.note ?: if (found.waiting.isEmpty()) "กำลังหาชื่ออื่นของเรื่องนี้…" else "ยังรอ ${found.waiting.joinToString(", ")}", color = Muted, fontSize = 12.sp, modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp))
+        } else if (found.failed.isNotEmpty()) Row(Modifier.padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically) {
+            Text("ค้นไม่สำเร็จ: ${found.failed.joinToString(", ")}", color = Muted, fontSize = 12.sp, modifier = Modifier.weight(1f))
+            TextButton({ Verify.retry(); searches.remove(query); attempt++ }) { Text("ลองใหม่") }
+        }
+        found.other?.let { Text("ค้นด้วยชื่อ $it ด้วย", color = Muted, fontSize = 12.sp, modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp)) }
+        if (!found.busy && found.cards.isEmpty()) Empty(Icons.Outlined.SearchOff, "ไม่พบ \"$query\"", "ลองพิมพ์ชื่อให้สั้นลง ใช้ชื่ออังกฤษหรือโรมาจิ หรือค้นหาด้วยรูปแทน", "ค้นหาด้วยรูป") { nav.go(Route.Scene) }
         LazyVerticalGrid(grid, contentPadding = gridPad, horizontalArrangement = gap, verticalArrangement = gap) {
             items(found.cards, key = { it.getString("source") + it.getString("url") }) { c ->
                 val more = c.optJSONArray("also")?.length() ?: 0
-                PosterCard(c.getString("title"), c.str("poster"), Modifier.animateItem(), c.str("source") + if (more > 0) " +$more" else "") { nav.open(c) }
+                val key = "search ${c.getString("url")}"
+                PosterCard(c.getString("title"), c.str("poster"), Modifier.animateItem(), c.str("source") + if (more > 0) " +$more" else "", key) { nav.open(c, key) }
             }
         }
     }
@@ -314,44 +440,53 @@ private fun SearchScreen(nav: Nav, route: Route.Search) {
 
 private val searches = HashMap<String, Search>()
 
-/** Every source at once, best matches shown as they arrive; a second spelling when the first finds little. */
+/**
+ * Every source at once, best matches shown as they arrive. Sites list a show under different names (romaji, English,
+ * Thai), so each site that did not find it is asked again by its other names, whatever the other sites found.
+ */
 private class Search(private val query: String, private val fallback: String?) {
     private val saved = searches[query]
     var cards: List<JSONObject> by mutableStateOf(saved?.cards ?: emptyList())
     var other: String? by mutableStateOf(saved?.other)
     var busy: Boolean by mutableStateOf(saved == null)
     private val all = LinkedHashMap<String, JSONObject>()
-    private var good = false
+    private var alts = emptyList<String>()
+    val waiting = mutableStateListOf<String>()
+    val failed = mutableStateListOf<String>()
 
     suspend fun run() {
         if (!busy) return
         val sources = Core.list("sources").map { it.getString("id") }
-        ask(sources, query)
-        if (!good) {
-            val alt = fallback ?: runCatching { Core.ask("suggest", "q" to query) as? String }.getOrElse { if (it is CancellationException) throw it; null }
-            if (alt != null && !alt.equals(query, ignoreCase = true)) {
-                other = alt
-                ask(sources, alt)
+        ask(sources, listOf(query))
+        val poor = sources.filter { it !in failed && it !in found }
+        if (poor.isNotEmpty()) {
+            val titles = cards.take(3).map { it.getString("title") }
+            val known = runCatching { (Core.ask("names", "q" to query, "titles" to JSONArray(titles)) as JSONArray).strings() }
+                .getOrElse { if (it is CancellationException) throw it; emptyList() }
+            // a long title nobody knows in full: its first word
+            val first = query.split(Regex("\\s+")).firstOrNull { it.length >= 4 }?.takeIf { cards.isEmpty() && it != query }
+            alts = (listOfNotNull(fallback) + known + listOfNotNull(first)).filter { !it.equals(query, true) }.distinctBy { it.lowercase() }
+            if (alts.isNotEmpty()) {
+                other = alts.first()
+                ask(poor, alts)
             }
         }
-        // a long title the sites do not know in full: try its first word
-        val first = query.trim().split(Regex("\\s+")).firstOrNull { it.length >= 4 }
-        if (cards.isEmpty() && first != null && first != query.trim()) {
-            other = first
-            ask(sources, first)
-        }
         busy = false
-        if (cards.isNotEmpty()) searches[query] = this
+        if (cards.isNotEmpty() && failed.isEmpty()) searches[query] = this
     }
 
-    private suspend fun ask(sources: List<String>, q: String) = coroutineScope {
+    private val found = HashSet<String>() // sources with a proper match
+
+    private suspend fun ask(sources: List<String>, names: List<String>) = coroutineScope {
+        waiting.addAll(sources)
         for (id in sources) launch {
-            val hits = runCatching { Core.list("searchSource", "source" to id, "q" to q) }.getOrElse { if (it is CancellationException) throw it; emptyList() }
+            val hits = runCatching { Core.list("searchSource", "source" to id, "names" to JSONArray(names)) }
+                .getOrElse { if (it is CancellationException) throw it; failed.add(id); emptyList() }
+            waiting.remove(id)
             if (hits.isEmpty()) return@launch
             for (c in hits) all.putIfAbsent(c.getString("source") + c.getString("url"), c)
-            val ranked = Core.obj("rank", "q" to query, "alt" to (other ?: ""), "cards" to JSONArray(all.values.toList()))
-            good = ranked.getBoolean("good")
-            cards = ranked.getJSONArray("items").objects()
+            if (Core.obj("rank", "q" to query, "alts" to JSONArray(names), "cards" to JSONArray(hits)).getBoolean("good")) found.add(id)
+            cards = Core.obj("rank", "q" to query, "alts" to JSONArray(alts), "cards" to JSONArray(all.values.toList())).getJSONArray("items").objects()
         }
     }
 }
@@ -404,8 +539,8 @@ private fun Browse(nav: Nav) {
     val genres = load("genres") { (Core.ask("genres") as JSONArray).strings() }.value?.getOrNull().orEmpty()
     fun any(all: String, list: List<Pair<String, String>>) = listOf("" to all) + list
 
-    SearchField(text, { text = it }, { search = text.trim() }, Modifier.fillMaxWidth().padding(horizontal = 12.dp))
-    LazyRow(contentPadding = PaddingValues(horizontal = 12.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+    SearchField(text, "กรองตามชื่อเรื่อง", { text = it; if (it.isEmpty()) search = "" }, { search = text.trim() }, Modifier.fillMaxWidth().padding(horizontal = 16.dp))
+    LazyRow(Modifier.padding(top = 8.dp), contentPadding = PaddingValues(horizontal = 16.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         item { Chip("เรียง", sort, listOf("TRENDING_DESC" to "มาแรง", "POPULARITY_DESC" to "ยอดนิยม", "SCORE_DESC" to "คะแนน", "START_DATE_DESC" to "ใหม่สุด", "FAVOURITES_DESC" to "คนชอบ")) { sort = it } }
         item { Chip("แนว", genre, any("ทุกแนว", genres.map { it to it })) { genre = it } }
         item { Chip("รูปแบบ", format, any("ทุกรูปแบบ", listOf("TV" to "TV", "MOVIE" to "Movie", "OVA" to "OVA", "ONA" to "ONA", "SPECIAL" to "Special"))) { format = it } }
@@ -430,57 +565,74 @@ private fun Browse(nav: Nav) {
     val nearEnd by remember { derivedStateOf { (state.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0) >= state.layoutInfo.totalItemsCount - 9 } }
     LaunchedEffect(nearEnd, pages.size) { if (nearEnd && more && pages.containsKey(page)) page++ }
 
-    if (result.value == null) LinearProgressIndicator(Modifier.fillMaxWidth())
+    if (result.value == null) LinearProgressIndicator(Modifier.fillMaxWidth().padding(horizontal = 16.dp))
     result.value?.exceptionOrNull()?.let { Message(anilistError(it), result.retry) }
     if (items.isEmpty() && result.value == null) return LazyVerticalGrid(grid, contentPadding = gridPad, horizontalArrangement = gap, verticalArrangement = gap) {
-        items(12) { Box(Modifier.aspectRatio(0.7f).clip(RoundedCornerShape(10.dp)).shimmer()) }
+        items(12) { Box(Modifier.aspectRatio(0.7f).clip(RoundedCornerShape(16.dp)).shimmer()) }
     }
     LazyVerticalGrid(grid, state = state, contentPadding = gridPad, horizontalArrangement = gap, verticalArrangement = gap) {
         itemsIndexed(items) { i, m ->
             val romaji = m.str("title_romaji")
             val title = m.str("title_english") ?: romaji ?: m.str("title_native") ?: ""
             val score = m.optInt("score").takeIf { it > 0 }?.let { "★ %.1f".format(it / 10.0) }
-            PosterCard(title, m.str("cover_url"), Modifier.appear(i), score) { nav.go(Route.Search(title, romaji)) }
+            PosterCard(title, m.str("cover_url"), Modifier.appear(i), score) { nav.find(title, romaji) }
         }
     }
 }
 
 @Composable
 private fun MyList(nav: Nav) {
-    if (Lib.myList.isEmpty()) return Message("ยังไม่มีเรื่องในรายการ\nกดปุ่มบุ๊กมาร์กในหน้าเรื่องเพื่อเพิ่ม")
+    if (Lib.myList.isEmpty()) return Empty(Icons.Outlined.BookmarkAdd, "ยังไม่มีเรื่องในรายการ", "เปิดหน้าเรื่องที่ชอบแล้วกด \"บันทึก\" แอปจะแจ้งให้รู้เมื่อมีตอนใหม่", "หาเรื่องดู") { nav.go(Route.Search("")) }
     val context = LocalContext.current
     var filter by rememberSaveable { mutableStateOf("") }
     val shown = Lib.myList.filter { filter == "" || ListStatus.get(context, it.getString("url")) == filter }
     Column {
         LazyRow(contentPadding = PaddingValues(horizontal = 16.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            items(listOf("" to "ทั้งหมด") + ListStatus.all) { (v, name) -> FilterChip(filter == v, { filter = v }, { Text(name) }) }
+            items(listOf("" to "ทั้งหมด") + ListStatus.all) { (v, name) ->
+                val n = if (v == "") Lib.myList.size else Lib.myList.count { ListStatus.get(context, it.getString("url")) == v }
+                FilterChip(filter == v, { filter = v }, { Text("$name $n") })
+            }
         }
-        if (shown.isEmpty()) Message("ยังไม่มีเรื่องในสถานะนี้")
+        if (shown.isEmpty()) Empty(Icons.Outlined.Bookmarks, "ยังไม่มีเรื่องในสถานะนี้", "เปลี่ยนสถานะของเรื่องได้ในหน้าเรื่องนั้น")
         LazyVerticalGrid(grid, contentPadding = gridPad, horizontalArrangement = gap, verticalArrangement = gap) {
             items(shown, key = { it.getString("url") }) { c ->
-                PosterCard(c.getString("title"), c.str("poster"), Modifier.animateItem(), c.str("source")) { nav.open(c) }
+                val key = "list ${c.getString("url")}"
+                PosterCard(c.getString("title"), c.str("poster"), Modifier.animateItem(), c.str("source"), key) { nav.open(c, key) }
             }
         }
     }
 }
 
+private val thai = Locale.forLanguageTag("th")
+private fun JSONObject.time(k: String) = Instant.ofEpochSecond(optLong(k)).atZone(ZoneId.systemDefault())
+
 @Composable
 private fun History(nav: Nav) {
     val scope = rememberCoroutineScope()
-    if (Lib.history.isEmpty()) return Message("ยังไม่มีประวัติการดู")
-    LazyColumn(Modifier.fillMaxSize(), contentPadding = gridPad, verticalArrangement = gap) {
-        items(Lib.history, key = { it.getString("ep_url") }) { h ->
-            val card = h.getJSONObject("card")
-            val url = h.getString("ep_url")
-            Row(Modifier.fillMaxWidth().animateItem().bounceClick { nav.open(card) }, verticalAlignment = Alignment.CenterVertically) {
-                Poster(card.str("poster"), Modifier.width(64.dp).aspectRatio(0.7f).clip(RoundedCornerShape(8.dp)))
-                Column(Modifier.weight(1f).padding(horizontal = 12.dp)) {
-                    Text(card.getString("title"), maxLines = 2, overflow = TextOverflow.Ellipsis)
-                    val day = Instant.ofEpochSecond(h.optLong("when")).atZone(ZoneId.systemDefault()).format(DateTimeFormatter.ofPattern("d MMM HH:mm", Locale.forLanguageTag("th")))
-                    Text("${h.optString("ep_label")} · ${if (h.optBoolean("dub")) "พากย์ไทย" else "ซับไทย"} · $day", color = Muted, fontSize = 12.sp)
-                    Lib.fraction(url)?.let { f -> LinearProgressIndicator({ f }, Modifier.fillMaxWidth().padding(top = 6.dp)) }
+    if (Lib.history.isEmpty()) return Empty(Icons.Outlined.History, "ยังไม่มีประวัติการดู", "ตอนที่ดูแล้วจะมาอยู่ที่นี่ พร้อมจำจุดที่ดูค้างไว้", "หาเรื่องดู") { nav.go(Route.Search("")) }
+    val today = LocalDate.now()
+    LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = 24.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Lib.history.groupBy { it.time("when").toLocalDate() }.forEach { (day, list) ->
+            item("day $day") {
+                val name = when (day) { today -> "วันนี้"; today.minusDays(1) -> "เมื่อวาน"; else -> day.format(DateTimeFormatter.ofPattern("EEEE d MMMM", thai)) }
+                Text(name, color = Muted, fontWeight = FontWeight.SemiBold, fontSize = 14.sp, modifier = Modifier.padding(start = 4.dp, top = 14.dp, bottom = 2.dp).animateItem())
+            }
+            items(list, key = { it.getString("ep_url") }) { h ->
+                val c = h.getJSONObject("card")
+                val url = h.getString("ep_url")
+                val key = "history $url"
+                Row(
+                    Modifier.fillMaxWidth().animateItem().bounceClick { nav.open(c, key) }.clip(MaterialTheme.shapes.large).background(MaterialTheme.colorScheme.surfaceContainer).padding(10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Poster(c.str("poster"), Modifier.width(64.dp).aspectRatio(0.7f).sharedPoster(key).clip(RoundedCornerShape(16.dp)))
+                    Column(Modifier.weight(1f).padding(start = 14.dp)) {
+                        Text(c.getString("title"), fontSize = 15.sp, lineHeight = 21.sp, fontWeight = FontWeight.Medium, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                        Text("${h.optString("ep_label")} · ${if (h.optBoolean("dub")) "พากย์ไทย" else "ซับไทย"} · ${h.time("when").format(DateTimeFormatter.ofPattern("HH:mm"))}", color = Muted, fontSize = 12.sp)
+                        Lib.fraction(url)?.let { f -> LinearProgressIndicator({ f }, Modifier.fillMaxWidth().padding(top = 8.dp)) }
+                    }
+                    IconButton({ scope.launch { Lib.json = Core.obj("unwatch", "url" to url) } }) { Icon(Icons.Default.Close, "ลบออกจากประวัติ", tint = Muted) }
                 }
-                IconButton({ scope.launch { Lib.json = Core.obj("unwatch", "url" to url) } }) { Icon(Icons.Default.Close, "ลบ", tint = Muted) }
             }
         }
     }
@@ -489,32 +641,45 @@ private fun History(nav: Nav) {
 @Composable
 private fun OnAir(nav: Nav) {
     var day by rememberSaveable { mutableIntStateOf(0) }
-    val zone = ZoneId.systemDefault()
     val today = LocalDate.now()
-    ScrollableTabRow(day, edgePadding = 12.dp) {
+    Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp), Arrangement.spacedBy(6.dp)) {
         (0..6).forEach { d ->
             val date = today.plusDays(d.toLong())
-            Tab(day == d, { day = d }, text = { Text(if (d == 0) "วันนี้" else date.format(DateTimeFormatter.ofPattern("EEE d", Locale.forLanguageTag("th")))) })
+            val on = day == d
+            val fill by animateColorAsState(if (on) Accent else MaterialTheme.colorScheme.surfaceContainer, label = "day")
+            val ink = if (on) OnAccent else MaterialTheme.colorScheme.onSurface
+            Column(
+                Modifier.weight(1f).clip(RoundedCornerShape(20.dp)).background(fill).selectable(on, role = Role.Tab) { day = d }.padding(vertical = 10.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+            ) {
+                Text(if (d == 0) "วันนี้" else date.format(DateTimeFormatter.ofPattern("EEE", thai)), color = ink, fontSize = 11.sp, maxLines = 1)
+                Text("${date.dayOfMonth}", color = ink, fontSize = 18.sp, fontWeight = FontWeight.Bold)
+            }
         }
     }
     // one saved copy whatever the date: yesterday's still covers six of today's seven days
     val week = load(SCHEDULE) { schedule() }
-    val r = week.value ?: return LinearProgressIndicator(Modifier.fillMaxWidth())
+    val r = week.value ?: return Column(Modifier.padding(16.dp), Arrangement.spacedBy(8.dp)) { repeat(5) { Box(Modifier.fillMaxWidth().height(100.dp).clip(MaterialTheme.shapes.large).shimmer()) } }
     r.exceptionOrNull()?.let { return Message(anilistError(it), week.retry) }
     AnimatedContent(day, transitionSpec = {
         val dir = if (targetState > initialState) 1 else -1
-        (slideInHorizontally { dir * it / 3 } + fadeIn()) togetherWith (slideOutHorizontally { -dir * it / 3 } + fadeOut())
+        (slideInHorizontally(tween(340, easing = FastOutSlowInEasing)) { dir * it / 4 } + fadeIn(tween(240, 40))) togetherWith (slideOutHorizontally { -dir * it / 4 } + fadeOut(tween(120)))
     }, label = "day") { d ->
-        val list = r.getOrThrow().filter { Instant.ofEpochSecond(it.getLong("at")).atZone(zone).toLocalDate() == today.plusDays(d.toLong()) }
-        LazyColumn(Modifier.fillMaxSize(), contentPadding = gridPad, verticalArrangement = gap) {
+        val list = r.getOrThrow().filter { it.time("at").toLocalDate() == today.plusDays(d.toLong()) }
+        if (list.isEmpty()) return@AnimatedContent Empty(Icons.Outlined.EventBusy, "ไม่มีตอนใหม่ในวันนี้", "ลองดูวันอื่นจากแถบด้านบน")
+        LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 24.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             items(list) { a ->
-                Row(Modifier.fillMaxWidth().bounceClick { nav.go(Route.Search(a.getString("title"), a.str("romaji"))) }, verticalAlignment = Alignment.CenterVertically) {
-                    Text(Instant.ofEpochSecond(a.getLong("at")).atZone(zone).format(DateTimeFormatter.ofPattern("HH:mm")), color = Accent, fontWeight = FontWeight.Bold, modifier = Modifier.width(52.dp))
-                    Poster(a.str("cover"), Modifier.width(56.dp).aspectRatio(0.7f).clip(RoundedCornerShape(8.dp)))
-                    Column(Modifier.padding(start = 12.dp)) {
-                        Text(a.getString("title"), maxLines = 2, overflow = TextOverflow.Ellipsis)
-                        Text("ตอนที่ ${a.getInt("episode")}", color = Muted, fontSize = 12.sp)
+                val aired = a.getLong("at") * 1000 < System.currentTimeMillis()
+                Row(
+                    Modifier.fillMaxWidth().bounceClick { nav.find(a.getString("title"), a.str("romaji")) }.clip(MaterialTheme.shapes.large).background(MaterialTheme.colorScheme.surfaceContainer).padding(10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Poster(a.str("cover"), Modifier.width(60.dp).aspectRatio(0.7f).clip(RoundedCornerShape(16.dp)))
+                    Column(Modifier.weight(1f).padding(horizontal = 14.dp)) {
+                        Text(a.getString("title"), fontSize = 15.sp, lineHeight = 21.sp, fontWeight = FontWeight.Medium, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                        Text("ตอนที่ ${a.getInt("episode")}" + if (aired) " · ออกอากาศแล้ว" else "", color = Muted, fontSize = 12.sp)
                     }
+                    Text(a.time("at").format(DateTimeFormatter.ofPattern("HH:mm")), color = if (aired) Muted else Accent, fontSize = 17.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(end = 6.dp))
                 }
             }
         }
@@ -556,8 +721,20 @@ private fun SourcePicker(source: String, title: String, onPick: (JSONObject) -> 
     }
 }
 
+/** A wide button with its picture and name; filled while it is on. */
 @Composable
-private fun DetailScreen(nav: Nav, card: JSONObject) {
+private fun Action(icon: ImageVector, label: String, on: Boolean, modifier: Modifier, onClick: () -> Unit) {
+    val fill by animateColorAsState(if (on) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainerHigh, label = "action")
+    Surface(onClick, modifier.height(48.dp), shape = CircleShape, color = fill) {
+        Row(horizontalArrangement = Arrangement.Center, verticalAlignment = Alignment.CenterVertically) {
+            AnimatedContent(icon, transitionSpec = { (scaleIn(spring(0.4f, 500f)) + fadeIn()) togetherWith (scaleOut() + fadeOut()) }, label = "icon") { Icon(it, null, Modifier.size(20.dp), Accent) }
+            Text(label, Modifier.padding(start = 8.dp), fontSize = 14.sp, fontWeight = FontWeight.Medium)
+        }
+    }
+}
+
+@Composable
+private fun DetailScreen(nav: Nav, card: JSONObject, from: String?) {
     val context = LocalContext.current
     val source = card.getString("source")
     val url = card.getString("url")
@@ -591,61 +768,79 @@ private fun DetailScreen(nav: Nav, card: JSONObject) {
         nav.go(Route.Play(full, track, track.indexOfFirst { it.getString("url") == ep.getString("url") }.coerceAtLeast(0)))
     }
 
+    val down by produceState(false, source) { value = runCatching { Core.ask("isDown", "source" to source) == true }.getOrDefault(false) }
+
     Box(Modifier.fillMaxSize()) {
     val list = rememberLazyListState()
     LazyColumn(Modifier.fillMaxSize().navigationBarsPadding(), state = list, contentPadding = PaddingValues(bottom = 24.dp)) {
         item {
-            Box(Modifier.fillMaxWidth().height(300.dp)) {
-                Poster(meta?.str("banner_url") ?: meta?.str("cover_url") ?: card.str("poster"), Modifier.fillMaxSize().graphicsLayer { alpha = 0.45f })
-                Box(Modifier.fillMaxSize().background(Brush.verticalGradient(listOf(Color.Transparent, Bg))))
-                IconButton({ nav.back() }, Modifier.statusBarsPadding()) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "กลับ") }
-                Row(Modifier.align(Alignment.BottomStart).padding(16.dp), verticalAlignment = Alignment.Bottom) {
-                    Poster(poster, Modifier.width(120.dp).aspectRatio(0.7f).clip(RoundedCornerShape(10.dp)))
-                    Column(Modifier.padding(start = 14.dp)) {
-                        Text(title, fontSize = 19.sp, fontWeight = FontWeight.Bold, maxLines = 4, overflow = TextOverflow.Ellipsis)
-                        val info = listOfNotNull(source, meta?.optInt("year")?.takeIf { it > 0 }?.toString(), meta?.optInt("score")?.takeIf { it > 0 }?.let { "★ %.1f".format(it / 10.0) })
-                        Text(info.joinToString(" · "), color = Muted, fontSize = 12.sp)
+            Box(Modifier.fillMaxWidth().height(340.dp).clipToBounds()) {
+                // moves slower than the page
+                Poster(meta?.str("banner_url") ?: meta?.str("cover_url") ?: card.str("poster"), Modifier.fillMaxSize().graphicsLayer {
+                    alpha = 0.5f
+                    translationY = if (list.firstVisibleItemIndex == 0) list.firstVisibleItemScrollOffset * 0.4f else 0f
+                })
+                Box(Modifier.fillMaxSize().background(Brush.verticalGradient(listOf(Color(0x660E0E10), Color.Transparent, Bg))))
+                Row(Modifier.align(Alignment.BottomStart).padding(horizontal = 20.dp, vertical = 12.dp), verticalAlignment = Alignment.Bottom) {
+                    Poster(poster, Modifier.width(128.dp).aspectRatio(0.7f).sharedPoster(from).clip(RoundedCornerShape(16.dp)))
+                    Column(Modifier.padding(start = 16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Text(title, fontSize = 21.sp, lineHeight = 29.sp, fontWeight = FontWeight.Bold, maxLines = 4, overflow = TextOverflow.Ellipsis)
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            meta?.optInt("score")?.takeIf { it > 0 }?.let { Pill("★ %.1f".format(it / 10.0), color = MaterialTheme.colorScheme.primaryContainer, content = MaterialTheme.colorScheme.onPrimaryContainer) }
+                            meta?.optInt("year")?.takeIf { it > 0 }?.let { Pill("$it") }
+                            if (episodes.isNotEmpty()) Pill("${track.size} ตอน")
+                        }
                     }
                 }
             }
         }
         item {
-            Row(Modifier.padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically) {
-                Button({ (resume ?: track.firstOrNull())?.let(::play) }, Modifier.weight(1f), enabled = track.isNotEmpty()) {
-                    Icon(Icons.Default.PlayArrow, null)
-                    Text(if (resume != null) "ดูต่อ ${resume.getString("label")}" else "เริ่มดู", maxLines = 1)
-                }
-                val context = LocalContext.current
-                val sources = load("sources ${Prefs.adult}") { Core.list("sources") }.value?.getOrNull()
-                if (sources?.any { it.getString("id") == source && !it.getBoolean("adult") } == true) {
-                    IconButton({ Share.send(context, source, url, title) }) { Icon(Icons.Default.Share, "แชร์", tint = Accent) }
-                }
+            Button({ (resume ?: track.firstOrNull())?.let(::play) }, Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp).height(56.dp), enabled = track.isNotEmpty()) {
+                Icon(Icons.Default.PlayArrow, null)
+                Text(if (resume != null) "ดูต่อ ${resume.getString("label")}" else "เริ่มดูตอนแรก", Modifier.padding(start = 8.dp), fontSize = 16.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+        }
+        item {
+            Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp), Arrangement.spacedBy(8.dp)) {
                 val saved = Lib.has(url)
-                IconButton({
+                Action(if (saved) Icons.Filled.Bookmark else Icons.Outlined.BookmarkAdd, if (saved) "บันทึกแล้ว" else "บันทึก", saved, Modifier.weight(1f)) {
                     val entry = JSONObject(card.toString()).put("title", title).put("poster", poster ?: JSONObject.NULL)
                     scope.launch { Lib.json = Core.obj("toggleList", "card" to entry) }
-                }) {
-                    AnimatedContent(saved, transitionSpec = { (scaleIn() + fadeIn()) togetherWith (scaleOut() + fadeOut()) }, label = "saved") {
-                        Icon(if (it) Icons.Default.Bookmark else Icons.Default.BookmarkBorder, "My List", tint = Accent)
-                    }
+                }
+                val sources = load("sources ${Prefs.adult}") { Core.list("sources") }.value?.getOrNull()
+                if (sources?.any { it.getString("id") == source && !it.getBoolean("adult") } == true) {
+                    Action(Icons.Outlined.Share, "แชร์", false, Modifier.weight(1f)) { Share.send(context, source, url, title) }
                 }
             }
         }
         item {
-            Row(Modifier.padding(horizontal = 16.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(Modifier.padding(horizontal = 16.dp, vertical = 4.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 SourcePicker(source, title) { nav.stack[nav.stack.lastIndex] = Route.Detail(it) }
                 if (Lib.has(url)) Chip("สถานะ", ListStatus.get(context, url), ListStatus.all) { ListStatus.set(context, url, it) }
             }
         }
+        if (down) item {
+            Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp).clip(MaterialTheme.shapes.medium).background(MaterialTheme.colorScheme.secondaryContainer).padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
+                Icon(Icons.Outlined.WarningAmber, null, tint = Accent)
+                Text("$source เพิ่งเล่นไม่ได้ แอปจะลองเว็บอื่นให้ก่อน หรือเลือกแหล่งเองด้านบน", Modifier.padding(start = 12.dp), fontSize = 13.sp, lineHeight = 19.sp)
+            }
+        }
         val synopsis = d?.str("synopsis") ?: meta?.str("description")
         if (synopsis != null) item {
-            Text(
-                synopsis, color = Muted, fontSize = 13.sp, lineHeight = 19.sp, maxLines = if (expanded) 99 else 3, overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.padding(16.dp, 8.dp).animateContentSize().bounceClick { expanded = !expanded },
-            )
+            Column(
+                Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp).clip(MaterialTheme.shapes.large).background(MaterialTheme.colorScheme.surfaceContainerLow)
+                    .clickable { expanded = !expanded }.animateContentSize(spring(0.8f, 400f)).padding(16.dp),
+            ) {
+                Text("เรื่องย่อ", fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(bottom = 6.dp))
+                Text(synopsis, color = Muted, fontSize = 14.sp, lineHeight = 22.sp, maxLines = if (expanded) 99 else 3, overflow = TextOverflow.Ellipsis)
+                Text(if (expanded) "ย่อ" else "อ่านเพิ่ม", color = Accent, fontSize = 13.sp, fontWeight = FontWeight.Medium, modifier = Modifier.padding(top = 6.dp))
+            }
         }
         if (d == null) item {
-            if (detail.value == null) LinearProgressIndicator(Modifier.fillMaxWidth().padding(16.dp))
+            if (detail.value == null) Column(Modifier.padding(16.dp)) {
+                LinearProgressIndicator(Modifier.fillMaxWidth())
+                Verify.note?.let { Text(it, color = Muted, fontSize = 12.sp, modifier = Modifier.padding(top = 6.dp)) }
+            }
             else Message(detail.value.exceptionOrNull()?.message ?: "", detail.retry)
         }
         if (hasBoth) item {
@@ -659,12 +854,14 @@ private fun DetailScreen(nav: Nav, card: JSONObject) {
                 items(seasons) { s -> FilterChip(s == current, { season = s }, { Text("Season $s") }) }
             }
         }
-        if (shown.size > 8) item {
-            AssistChip(
-                { scope.launch { list.animateScrollToItem(list.layoutInfo.totalItemsCount - 1) } },
-                { Text("ไปตอนล่าสุด") }, Modifier.padding(horizontal = 16.dp),
-                leadingIcon = { Icon(Icons.Default.KeyboardDoubleArrowDown, null, Modifier.size(18.dp)) },
-            )
+        if (shown.isNotEmpty()) item {
+            Row(Modifier.fillMaxWidth().padding(start = 20.dp, end = 12.dp, top = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+                Text("ตอนทั้งหมด", fontSize = 20.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
+                if (shown.size > 8) TextButton({ scope.launch { list.animateScrollToItem(list.layoutInfo.totalItemsCount - 1) } }) {
+                    Text("ไปตอนล่าสุด")
+                    Icon(Icons.Default.KeyboardArrowDown, null)
+                }
+            }
         }
         itemsIndexed(shown, key = { _, e -> e.getString("url") }) { i, e ->
             val epUrl = e.getString("url")
@@ -674,25 +871,34 @@ private fun DetailScreen(nav: Nav, card: JSONObject) {
             val preview = info?.str("thumbnail")
             // watched to the end: dimmed
             val seen = (Lib.fraction(epUrl) ?: 0f) >= 0.9f
-            Column(Modifier.fillMaxWidth().padding(16.dp, 4.dp).graphicsLayer { alpha = if (seen) 0.5f else 1f }.clip(RoundedCornerShape(10.dp)).background(Panel).bounceClick { play(e) }) {
-                Row(Modifier.fillMaxWidth().padding(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Box(Modifier.width(128.dp).aspectRatio(16f / 9f).clip(RoundedCornerShape(8.dp)), contentAlignment = Alignment.Center) {
+            Column(Modifier.fillMaxWidth().padding(16.dp, 4.dp).appear(i).bounceClick { play(e) }.graphicsLayer { alpha = if (seen) 0.55f else 1f }
+                .clip(MaterialTheme.shapes.large).background(if (epUrl == last?.str("ep_url")) MaterialTheme.colorScheme.secondaryContainer else MaterialTheme.colorScheme.surfaceContainer)) {
+                Row(Modifier.fillMaxWidth().padding(10.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Box(Modifier.width(128.dp).aspectRatio(16f / 9f).clip(RoundedCornerShape(16.dp)), contentAlignment = Alignment.Center) {
                         Poster(preview ?: fallback, Modifier.fillMaxSize().graphicsLayer { alpha = if (preview != null) 1f else 0.45f })
                         Box(Modifier.size(30.dp).background(Color(0x88000000), CircleShape), contentAlignment = Alignment.Center) {
                             Icon(Icons.Default.PlayArrow, null, tint = if (epUrl == last?.str("ep_url")) Accent else Color.White, modifier = Modifier.size(20.dp))
                         }
                     }
                     Column(Modifier.weight(1f).padding(start = 12.dp)) {
-                        Text(e.getString("label") + if (seen) "  ✓" else "", color = if (epUrl == last?.str("ep_url")) Accent else Color.Unspecified)
+                        Text(e.getString("label"), fontWeight = FontWeight.SemiBold, color = if (epUrl == last?.str("ep_url")) Accent else Color.Unspecified)
                         name?.let { Text(it, color = Muted, fontSize = 12.sp, maxLines = 2, overflow = TextOverflow.Ellipsis) }
-                        info?.optInt("length")?.takeIf { it > 0 }?.let { Text("$it นาที", color = Muted, fontSize = 11.sp) }
+                        val facts = listOfNotNull(info?.optInt("length")?.takeIf { it > 0 }?.let { "$it นาที" }, if (seen) "ดูจบแล้ว" else null)
+                        if (facts.isNotEmpty()) Text(facts.joinToString(" · "), color = Muted, fontSize = 12.sp)
                     }
                 }
                 Lib.fraction(epUrl)?.let { f -> LinearProgressIndicator({ f }, Modifier.fillMaxWidth().height(3.dp)) }
             }
         }
     }
-    // rows scrolled up must not show through the clock and battery
-    Box(Modifier.fillMaxWidth().windowInsetsTopHeight(WindowInsets.statusBars).background(Bg.copy(alpha = 0.85f)))
+    // the bar fills in as the picture scrolls away: rows must not show through the clock and battery
+    val past by remember { derivedStateOf { list.firstVisibleItemIndex > 0 || list.firstVisibleItemScrollOffset > 500 } }
+    val fill by animateColorAsState(if (past) MaterialTheme.colorScheme.surfaceContainer else Color.Transparent, label = "bar")
+    Row(Modifier.fillMaxWidth().background(fill).statusBarsPadding().padding(horizontal = 4.dp).height(56.dp), verticalAlignment = Alignment.CenterVertically) {
+        IconButton({ nav.back() }, colors = IconButtonDefaults.iconButtonColors(containerColor = if (past) Color.Transparent else Color(0x990E0E10))) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "กลับ") }
+        AnimatedVisibility(past, enter = fadeIn() + slideInVertically { it / 2 }, exit = fadeOut()) {
+            Text(title, fontSize = 17.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(horizontal = 8.dp))
+        }
+    }
     }
 }

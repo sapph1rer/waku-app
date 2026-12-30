@@ -36,6 +36,7 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
@@ -223,7 +224,8 @@ fun PlayerGestures(onTap: () -> Unit, onSwipe: () -> Unit, onJump: (Int) -> Unit
         var shownLevel by remember { mutableStateOf(Level(true, 0f)) }
         level?.let { shownLevel = it }
         AnimatedVisibility(
-            level != null, Modifier.align(if (shownLevel.brightness) Alignment.CenterStart else Alignment.CenterEnd).padding(horizontal = 48.dp),
+            // on the side away from the finger, so the hand does not cover it
+            level != null, Modifier.align(if (shownLevel.brightness) Alignment.CenterEnd else Alignment.CenterStart).padding(horizontal = 48.dp),
             enter = fadeIn(tween(80)), exit = fadeOut(tween(250)),
         ) { LevelBar(shownLevel) }
     }
@@ -282,10 +284,11 @@ private fun LevelBar(level: Level) {
     }
 }
 
-/** Back 10, play / pause and forward 10: bare icons, so that the picture stays visible. */
+/** Previous episode, back 10, play / pause, forward 10 and next episode: bare icons, so that the picture stays visible. */
 @Composable
-fun CenterButtons(playing: Boolean, buffering: Boolean, onJump: (Int) -> Unit, onPause: () -> Unit, modifier: Modifier) {
-    Row(modifier, verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(64.dp)) {
+fun CenterButtons(playing: Boolean, buffering: Boolean, onJump: (Int) -> Unit, onPause: () -> Unit, modifier: Modifier, onPrevious: (() -> Unit)?, onNext: (() -> Unit)?) {
+    Row(modifier, verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(40.dp)) {
+        EpisodeButton(Icons.Default.SkipPrevious, "ตอนก่อนหน้า", onPrevious)
         JumpButton(-1) { onJump(-10) }
         Box(Modifier.size(72.dp).bounceClick(onPause), contentAlignment = Alignment.Center) {
             if (buffering) CircularProgressIndicator(Modifier.size(48.dp), color = Color.White, strokeWidth = 3.dp)
@@ -294,6 +297,15 @@ fun CenterButtons(playing: Boolean, buffering: Boolean, onJump: (Int) -> Unit, o
             }
         }
         JumpButton(1) { onJump(10) }
+        EpisodeButton(Icons.Default.SkipNext, "ตอนถัดไป", onNext)
+    }
+}
+
+/** Dimmed at the first / last episode; the place stays taken so the others do not move. */
+@Composable
+private fun EpisodeButton(icon: ImageVector, label: String, onClick: (() -> Unit)?) {
+    IconButton({ onClick?.invoke() }, Modifier.size(56.dp), enabled = onClick != null) {
+        Icon(icon, label, tint = Color.White.copy(alpha = if (onClick != null) 1f else 0.3f), modifier = Modifier.size(36.dp))
     }
 }
 

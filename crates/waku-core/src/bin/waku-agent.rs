@@ -104,13 +104,15 @@ fn command(mgr: &SourceManager, r: &Value) -> String {
         "search" => {
             // every source on its own thread, each timed
             let q = s("q");
+            let mut names = vec![q.clone()];
+            names.extend(mgr.other_names(&q, &[]));
             let ids: Vec<String> = mgr.sources().iter().map(|x| x.id().to_string()).collect();
             let res: Vec<String> = std::thread::scope(|sc| {
                 let hs: Vec<_> = ids.iter().map(|id| {
-                    let q = q.clone();
+                    let names = names.clone();
                     sc.spawn(move || {
                         let t = Instant::now();
-                        let r = mgr.search(id, &q);
+                        let r = mgr.search_names(id, &names);
                         let ms = t.elapsed().as_millis();
                         match r {
                             Ok(v) => {
@@ -126,7 +128,7 @@ fn command(mgr: &SourceManager, r: &Value) -> String {
                 }).collect();
                 hs.into_iter().map(|h| h.join().unwrap_or_default()).collect()
             });
-            res.concat()
+            format!("names: {names:?}\n{}", res.concat())
         }
         "latest" => match mgr.latest(&s("source"), 1) {
             Ok(v) => v.iter().map(|c| format!("{} | {} | poster={} | badge={:?}\n", c.title, c.url, c.poster.as_deref().unwrap_or("-"), c.badge)).collect(),

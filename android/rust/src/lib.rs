@@ -64,6 +64,9 @@ impl Browser for WebView {
         let v = self.ask(json!({"op": "cookies", "url": url}))?;
         Ok((str_of(&v, "cookies"), str_of(&v, "ua")))
     }
+    fn cookie_expiry(&self, url: &str) -> Option<u64> {
+        self.ask(json!({"op": "cookies", "url": url})).ok()?.get("expires")?.as_u64()
+    }
     fn sniff(&self, url: &str, referer: &str) -> Result<Sniffed> {
         let v = self.ask(json!({"op": "sniff", "url": url, "referer": referer}))?;
         let urls = v.get("urls").and_then(Value::as_array).map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default();
@@ -144,18 +147,17 @@ fn dispatch(op: &str, a: &Value) -> Result<Value> {
         // one source at a time, so that the app can show answers as they come in
         "searchSource" => {
             let m = mgr()?;
-            json!(screened(&m, m.search(&str_of(a, "source"), &str_of(a, "q"))?))
+            json!(screened(&m, m.search_names(&str_of(a, "source"), &arg::<Vec<String>>(a, "names")?)?))
         }
         // best matches first; loose (typo) matches only when nothing matches properly
         "rank" => {
             let q = str_of(a, "q");
-            let alt = str_of(a, "alt");
+            let alts: Vec<String> = arg(a, "alts")?;
             let cards: Vec<AnimeCard> = arg(a, "cards")?;
             let score = |c: &AnimeCard| {
                 let slug = c.url.trim_end_matches('/').rsplit('/').next().unwrap_or("").replace('-', " ");
                 let hay = format!("{} {slug}", c.title);
-                let s = waku_core::text::score(&q, &hay);
-                if alt.is_empty() { s } else { s.max(waku_core::text::score(&alt, &hay)) }
+                alts.iter().map(|n| waku_core::text::score(n, &hay)).fold(waku_core::text::score(&q, &hay), f32::max)
             };
             let mut scored: Vec<(f32, AnimeCard)> = cards.into_iter().map(|c| (score(&c), c)).collect();
             scored.sort_by(|a, b| b.0.total_cmp(&a.0));
@@ -165,7 +167,12 @@ fn dispatch(op: &str, a: &Value) -> Result<Value> {
             let mut groups: Vec<(AnimeCard, Vec<Value>)> = Vec::new();
             for c in list {
                 match groups.iter_mut().find(|g| waku_core::text::same_show(&g.0.title, &c.title)) {
-                    Some(g) => g.1.push(json!({"source": c.source, "url": c.url})),
+                    // a site that just failed does not stand for the show while another has it
+                    Some(g) => {
+                        let better = waku_core::health::source_down(&g.0.source) && !waku_core::health::source_down(&c.source);
+                        let other = if better { std::mem::replace(&mut g.0, c) } else { c };
+                        g.1.push(json!({"source": other.source, "url": other.url}));
+                    }
                     None => groups.push((c, Vec::new())),
                 }
             }
@@ -197,11 +204,8 @@ fn dispatch(op: &str, a: &Value) -> Result<Value> {
             });
             json!(screened(&m, found))
         }
-        // another spelling to try (romaji), for Thai / mistyped / English titles
-        "suggest" => {
-            let found = anilist::search(mgr()?.http(), &str_of(a, "q"))?;
-            json!(found.first().and_then(|x| x.title_romaji.clone()))
-        }
+        // the show's other names, for the sites that list it under one of those
+        "names" => json!(mgr()?.other_names(&str_of(a, "q"), &arg::<Vec<String>>(a, "titles")?)),
         "detail" => {
             let d = mgr()?.detail(&str_of(a, "source"), &str_of(a, "url"))?;
             if mgr()?.is_adult(&d.source) && underage(&format!("{} {} {}", d.title, d.tags.join(" "), d.synopsis)) {
@@ -238,10 +242,21 @@ fn dispatch(op: &str, a: &Value) -> Result<Value> {
                 st = mgr()?.deepen(&st).context("no video found on the player page")?;
             }
             let title = str_of(a, "title");
+            // a video host behind Cloudflare wants its own session, not the one of the page that embeds it
+            let session = |mut c: waku_core::player::Candidate| {
+                if !c.headers.iter().any(|h| h.to_lowercase().starts_with("cookie:"))
+                    && let Some((cookie, ua)) = waku_core::http::session_for(&c.url)
+                {
+                    c.headers.push(format!("Cookie: {cookie}"));
+                    c.user_agent = ua;
+                }
+                c
+            };
             let list: Vec<Value> = st
                 .variants
                 .iter()
                 .flat_map(|var| waku_core::player::candidates(&st, var, &title))
+                .map(session)
                 .map(|c| json!({
                     "url": c.url, "referrer": c.referrer, "userAgent": c.user_agent, "headers": c.headers,
                     "forceHls": c.force_hls, "height": c.height, "server": c.server, "source": c.source,
@@ -261,10 +276,24 @@ fn dispatch(op: &str, a: &Value) -> Result<Value> {
             json!(hlsproxy::wrap(&url, ctx)?)
         }
         "report" => {
-            let ok: bool = arg(a, "ok")?;
-            waku_core::health::record(&str_of(a, "url"), ok);
-            waku_core::health::record_source(&str_of(a, "source"), ok);
+            waku_core::health::record(&str_of(a, "url"), arg(a, "ok")?);
             Value::Null
+        }
+        // a whole episode: did any server of this source play it?
+        "reportSource" => {
+            waku_core::health::record_source(&str_of(a, "source"), arg(a, "ok")?);
+            Value::Null
+        }
+        "isDown" => json!(waku_core::health::source_down(&str_of(a, "source"))),
+        // which anime a screenshot is from (trace.moe); 18+ shows only while those sources are on
+        "scene" => {
+            let image = waku_core::stream::b64_decode(&str_of(a, "image")).context("bad image")?;
+            let adult = Settings::load().adult_sources;
+            json!(meta::tracemoe::search_image(mgr()?.http(), image)?
+                .into_iter()
+                .filter(|h| !h.adult || (adult && !underage(&format!("{} {}", h.title_romaji, h.title_native.as_deref().unwrap_or("")))))
+                .map(|h| json!({"title": h.title(true), "romaji": h.title_romaji, "episode": h.episode, "at": h.at, "similarity": h.similarity, "image": h.image}))
+                .collect::<Vec<_>>())
         }
         // the same episode on other sources, best first (searched only when every server failed)
         "alternatives" => {
@@ -280,7 +309,9 @@ fn dispatch(op: &str, a: &Value) -> Result<Value> {
                 })
                 .take(3)
                 .collect();
-            json!(found)
+            // the ones that just failed last
+            let (down, up): (Vec<Value>, Vec<Value>) = found.into_iter().partition(|x| waku_core::health::source_down(&str_of(x, "source")));
+            json!([up, down].concat())
         }
         "library" => library_json()?,
         "toggleList" => {
@@ -328,6 +359,10 @@ fn dispatch(op: &str, a: &Value) -> Result<Value> {
             .into_iter()
             .map(|x| json!({"kind": x.kind, "start": x.start, "end": x.end}))
             .collect::<Vec<_>>()),
+        "clearSessions" => {
+            waku_core::http::clear_sessions();
+            Value::Null
+        }
         "settings" => json!(Settings::load()),
         "set" => {
             let mut v = json!(Settings::load());
@@ -363,6 +398,8 @@ pub extern "system" fn Java_dev_waku_app_Core_init(mut env: JNIEnv, _: JClass, d
         std::env::set_var("XDG_CONFIG_HOME", format!("{dir}/config"));
         std::env::set_var("XDG_CACHE_HOME", format!("{dir}/cache"));
     }
+    // the WebView's own cookie store survives restarts: no plain-text copy next to it
+    waku_core::http::keep_sessions_in_memory();
     if let (Ok(vm), Ok(obj)) = (env.get_java_vm(), env.new_global_ref(browser)) {
         waku_core::http::set_browser(Box::new(WebView { vm, obj }));
     }

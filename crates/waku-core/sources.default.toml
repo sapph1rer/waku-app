@@ -17,7 +17,77 @@
 # ถ้าเลขใหม่กว่าในเครื่องจะอัปเดตให้เอง (ถ้าไม่ได้แก้ไฟล์เอง) → แก้กฎแล้ว "เพิ่มเลข" ทุกครั้งก่อน push
 # ─────────────────────────────────────────────────────────────────────────────
 
-revision = 7
+revision = 9
+
+# aliases: ชื่อที่คนไทยพิมพ์ค้น → ชื่อที่เว็บใช้ (แถวละเรื่อง ชื่อไหนก็ค้นเจอทั้งแถว) อัปเดตผ่าน revision เหมือนกฎอื่น
+aliases = [
+    ["ฟรีเรน", "คำอธิษฐานในวันที่จากลา", "Frieren", "Sousou no Frieren"],
+    ["ดาบพิฆาตอสูร", "Kimetsu no Yaiba", "Demon Slayer"],
+    ["มหาเวทย์ผนึกมาร", "จูจุสึไคเซ็น", "Jujutsu Kaisen"],
+    ["ผ่าพิภพไททัน", "ไททัน", "Shingeki no Kyojin", "Attack on Titan"],
+    ["วันพีช", "วันพีซ", "One Piece"],
+    ["นารูโตะ", "นินจาจอมคาถา", "Naruto"],
+    ["โบรูโตะ", "Boruto"],
+    ["บลีช", "เทพมรณะ", "Bleach"],
+    ["มายฮีโร่", "มายฮีโร่อคาเดเมีย", "Boku no Hero Academia", "My Hero Academia"],
+    ["แบล็คโคลเวอร์", "Black Clover"],
+    ["ฮันเตอร์", "ฮันเตอร์เอ็กซ์ฮันเตอร์", "Hunter x Hunter"],
+    ["สปายแฟมิลี่", "Spy x Family"],
+    ["เชนซอว์แมน", "Chainsaw Man"],
+    ["โซโลเลเวลลิ่ง", "Solo Leveling", "Ore dake Level Up na Ken"],
+    ["สไลม์", "เกิดใหม่ทั้งทีก็เป็นสไลม์ไปซะแล้ว", "Tensei shitara Slime", "Slime Datta Ken"],
+    ["รีเซโร่", "Re:Zero"],
+    ["โคโนะซูบะ", "ขอให้โชคดีมีชัยในโลกแฟนตาซี", "Kono Subarashii", "KonoSuba"],
+    ["โอเวอร์ลอร์ด", "Overlord"],
+    ["ซอร์ดอาร์ตออนไลน์", "Sword Art Online"],
+    ["แฟรี่เทล", "ศึกจอมเวทอภินิหาร", "Fairy Tail"],
+    ["ดราก้อนบอล", "Dragon Ball"],
+    ["โคนัน", "ยอดนักสืบจิ๋วโคนัน", "Detective Conan", "Meitantei Conan"],
+    ["กินทามะ", "Gintama"],
+    ["แขนกลคนแปรธาตุ", "Fullmetal Alchemist", "Hagane no Renkinjutsushi"],
+    ["เดธโน้ต", "Death Note"],
+    ["โค้ดกีอัส", "Code Geass"],
+    ["โตเกียวกูล", "Tokyo Ghoul"],
+    ["โตเกียวรีเวนเจอร์ส", "Tokyo Revengers"],
+    ["วันพันช์แมน", "เทพบุตรหมัดเดียวจอด", "One Punch Man"],
+    ["ม็อบไซโค", "Mob Psycho 100"],
+    ["ไฮคิว", "คู่ตบฟ้าประทาน", "Haikyuu"],
+    ["บลูล็อค", "ขังดวลแข้ง", "Blue Lock"],
+    ["สแลมดังก์", "Slam Dunk"],
+    ["คุโรโกะ", "นายจืดพลิกสังเวียนบาส", "Kuroko no Basket"],
+    ["ดร.สโตน", "Dr. Stone"],
+    ["เนเวอร์แลนด์", "พันธสัญญาเนเวอร์แลนด์", "Yakusoku no Neverland", "The Promised Neverland"],
+    ["โจโจ้", "โจโจ้ล่าข้ามศตวรรษ", "JoJo no Kimyou na Bouken", "JoJo's Bizarre Adventure"],
+    ["ยอดนักปรุงโซมะ", "Shokugeki no Souma", "Food Wars"],
+    ["มาโดกะ", "สาวน้อยเวทมนตร์มาโดกะ", "Madoka Magica"],
+    ["เคนชิน", "ซามูไรพเนจร", "Rurouni Kenshin"],
+    ["อินุยาฉะ", "เทพอสูรจิ้งจอกเงิน", "Inuyasha"],
+    ["เซเลอร์มูน", "Sailor Moon"],
+    ["โปเกมอน", "Pokemon"],
+    ["ดิจิมอน", "Digimon"],
+    ["อีวานเกเลียน", "เอวานเกเลี่ยน", "Evangelion"],
+    ["กันดั้ม", "Gundam"],
+    ["บาปเจ็ดประการ", "ศึกตำนานเจ็ดอัศวิน", "Nanatsu no Taizai", "Seven Deadly Sins"],
+    ["คางุยะ", "สารภาพรักกับคุณคางุยะซะดีๆ", "Kaguya-sama"],
+    ["โอชิโนะโกะ", "เกิดใหม่เป็นลูกโอชิ", "Oshi no Ko"],
+    ["ดันดาดัน", "Dandadan"],
+    ["ไคจูหมายเลข 8", "Kaijuu 8-gou", "Kaiju No. 8"],
+    ["หมอยา", "หมอยาตำรับโคมแดง", "สืบคดีปริศนา หมอยาตำรับโคมแดง", "Kusuriya no Hitorigoto", "The Apothecary Diaries"],
+    ["ซากาโมโตะ", "Sakamoto Days"],
+    ["วินด์เบรกเกอร์", "Wind Breaker"],
+    ["คณะประพันธกรจรจัด", "Bungou Stray Dogs"],
+    ["หน่วยผจญคนไฟลุก", "Enen no Shouboutai", "Fire Force"],
+    ["ผู้กล้าโล่ผงาด", "Tate no Yuusha", "The Rising of the Shield Hero"],
+    ["เกิดชาตินี้พี่ต้องเทพ", "Mushoku Tensei"],
+    ["ห้องเรียนนิยมเฉพาะยอดคน", "ขอต้อนรับสู่ห้องเรียนนิยมเฉพาะยอดคน", "Youkoso Jitsuryoku", "Classroom of the Elite"],
+    ["สไตนส์เกท", "Steins Gate"],
+    ["วินแลนด์ซากา", "สงครามคนทมิฬ", "Vinland Saga"],
+    ["โนเกมโนไลฟ์", "No Game No Life"],
+    ["ไวโอเล็ต", "จดหมายฉบับสุดท้าย", "Violet Evergarden"],
+    ["หลับตาฝันถึงชื่อเธอ", "Kimi no Na wa", "Your Name"],
+    ["บจจิเดอะร็อก", "Bocchi the Rock"],
+    ["ชาแมนคิง", "Shaman King"],
+]
 
 [[source]]
 id = "waku"
@@ -53,9 +123,12 @@ id = "anifume"
 name = "Anifume"
 base = "https://anifume.com"
 enabled = true
-note = "heuristic — markup not verified yet (use Test in Settings)"
+note = "own site engine — series /<id>, episodes /<id>/<n>, links from /api.php — verified 30 Dec 2026"
 latest_paths = ["/"]
-search_path = "/search/{q}"
+page_path = "/?page={n}"
+search_path = "/?q={q}"
+series_path = '^/\d+/?$'
+episode_path = '^/\d+/\d+/?$'
 title_strip = '\s*(ตอนที่|ซับไทย|พากย์ไทย|ยังไม่จบ|จบแล้ว).*$'
 
 [[source]]
@@ -75,7 +148,8 @@ base = "https://fairyanime.net"
 enabled = true
 note = "heuristic — markup not verified yet"
 latest_paths = ["/"]
-search_path = "" # no search on this site: its front-page list is filtered instead
+search_path = "" # its search is a form POST (older versions of the app filter the front page instead)
+search_post = "/query/ query"
 title_strip = '\s*(ตอนที่|ซับไทย|พากย์ไทย|ยังไม่จบ|จบแล้ว).*$'
 
 [[source]]

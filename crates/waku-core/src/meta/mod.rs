@@ -102,7 +102,7 @@ impl AnimeMeta {
         self.eps.iter().find(|e| e.number == n)
     }
 
-    fn all_titles(&self) -> Vec<&str> {
+    pub fn all_titles(&self) -> Vec<&str> {
         let mut v: Vec<&str> = [&self.title_romaji, &self.title_english, &self.title_native]
             .into_iter()
             .flatten()
