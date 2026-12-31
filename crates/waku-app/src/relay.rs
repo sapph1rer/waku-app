@@ -236,7 +236,7 @@ pub fn start(server: &str, code: &str, tx: Sender<Msg>, ctx: egui::Context) -> R
                     if fails == 3 {
                         let _ = tx.send(Msg::Party(Wire::Chat {
                             name: String::new(),
-                            text: crate::i18n::tr("Connection to the room keeps dropping — retrying…", "การเชื่อมต่อห้องหลุดบ่อย — กำลังต่อใหม่…").into(),
+                            text: crate::i18n::tr("Connection lost. Reconnecting…", "การเชื่อมต่อขาดหาย กำลังเชื่อมต่อใหม่…").into(),
                         }));
                         ctx.request_repaint();
                     }
@@ -299,8 +299,8 @@ fn send_loop(rx: Receiver<Wire>, url: String, key: [u8; 32], me: u64, seq: Arc<A
                             let _ = tx.send(Msg::Party(Wire::Chat {
                                 name: String::new(),
                                 text: crate::i18n::tr(
-                                    "ntfy.sh is limiting messages from this connection (about 250 a day) — retrying",
-                                    "ntfy.sh จำกัดจำนวนข้อความจากเน็ตนี้ (ประมาณ 250 ข้อความ/วัน) — กำลังลองใหม่",
+                                    "Daily message limit reached (ntfy.sh). Retrying…",
+                                    "ถึงขีดจำกัดข้อความต่อวันของ ntfy.sh แล้ว กำลังลองใหม่…",
                                 )
                                 .into(),
                             }));

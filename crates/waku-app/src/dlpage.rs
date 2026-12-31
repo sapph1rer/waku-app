@@ -52,7 +52,7 @@ impl WakuApp {
             }
         }
         if n > 0 {
-            self.notify(trf!("Downloading {n} episode(s) — see the Downloads tab", "กำลังดาวน์โหลด {n} ตอน — ดูได้ที่แท็บดาวน์โหลด"));
+            self.notify(trf!("Downloading {n} episode(s)", "กำลังดาวน์โหลด {n} ตอน"));
         }
     }
 
@@ -123,7 +123,7 @@ impl WakuApp {
                     ui.horizontal(|ui| {
                         let (glyph, col, text) = match &s.status {
                             Status::Queued => (icon::HOURGLASS, MUTED, tr("waiting", "รอคิว").to_string()),
-                            Status::Resolving => (icon::MAGNIFYING_GLASS, MUTED, tr("finding the link…", "กำลังหาลิงก์…").to_string()),
+                            Status::Resolving => (icon::MAGNIFYING_GLASS, MUTED, tr("Preparing…", "กำลังเตรียม…").to_string()),
                             Status::Downloading => {
                                 let pct = (j.fraction() * 100.0).round();
                                 (icon::DOWNLOAD_SIMPLE, ACCENT_HI, format!("{pct:.0}% · {} · {}", mb(s.bytes), s.server))
@@ -134,7 +134,7 @@ impl WakuApp {
                         };
                         ui.label(RichText::new(glyph).size(18.0).color(col));
                         ui.vertical(|ui| {
-                            ui.label(RichText::new(format!("{} — {}", j.card.title, i18n::ep_name(&j.ep))).font(bold(14.0)));
+                            ui.label(RichText::new(format!("{} · {}", j.card.title, i18n::ep_name(&j.ep))).font(bold(14.0)));
                             ui.label(RichText::new(text).size(12.5).color(MUTED));
                         });
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -170,7 +170,7 @@ impl WakuApp {
             widgets::empty(
                 ui,
                 icon::DOWNLOAD_SIMPLE,
-                tr("Nothing downloaded yet — press the download button on an episode", "ยังไม่มีเรื่องที่ดาวน์โหลด — กดปุ่มดาวน์โหลดที่ตอนในหน้าเรื่อง"),
+                tr("No downloads yet", "ยังไม่มีรายการดาวน์โหลด"),
             );
             return;
         }

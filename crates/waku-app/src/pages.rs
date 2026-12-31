@@ -1,24 +1,16 @@
-//! Home, Browse, Search, My List, History and Settings.
+//! Home, Browse, Search and Settings.
 
 use crate::app::{Page, WakuApp};
 use crate::i18n::{self, Lang, tr};
 use crate::theme::*;
 use crate::trf;
 use crate::widgets::{self, backdrop, card_grid, card_row, chip, section_title};
-use egui::{CornerRadius, Frame, Margin, RichText, Sense, Stroke, Ui, pos2, vec2};
+use egui::{CornerRadius, Frame, Margin, RichText, Sense, Ui, pos2, vec2};
 use egui_phosphor::regular as icon;
 use waku_core::AnimeCard;
 use waku_core::text::truncate;
 
 const PAD: i8 = 36;
-
-fn card_frame() -> Frame {
-    Frame::new()
-        .fill(BAR)
-        .corner_radius(CornerRadius::same(8))
-        .inner_margin(Margin::same(18))
-        .stroke(Stroke::new(1.0, LINE))
-}
 
 impl WakuApp {
     /// Source pills with health dots. Returns the clicked source id.
@@ -41,7 +33,7 @@ impl WakuApp {
         out
     }
 
-    fn grid_of(&mut self, ui: &mut Ui, cards: &[AnimeCard], show_source: bool) {
+    pub fn grid_of(&mut self, ui: &mut Ui, cards: &[AnimeCard], show_source: bool) {
         let mut open = None;
         card_grid(ui, cards, |ui, c| {
             let sub = if show_source {
@@ -80,8 +72,8 @@ impl WakuApp {
                     ui,
                     icon::BROADCAST,
                     tr(
-                        "No sources enabled — edit sources.toml in Settings",
-                        "ไม่มีแหล่งที่เปิดใช้ — แก้ sources.toml ในหน้าตั้งค่า",
+                        "No sources enabled",
+                        "ไม่มีแหล่งที่เปิดใช้งาน",
                     ),
                 );
             });
@@ -399,7 +391,7 @@ impl WakuApp {
 
     pub fn browse_page(&mut self, ui: &mut Ui) {
         ui.horizontal(|ui| {
-            ui.label(RichText::new(tr("Browse", "เรียกดู")).font(bold(28.0)));
+            ui.label(RichText::new(tr("Browse", "สำรวจ")).font(bold(28.0)));
             ui.add_space(18.0);
             if widgets::chip(ui, &format!("{}  {}", icon::BROADCAST, tr("Latest on the sources", "ล่าสุดจากแต่ละแหล่ง")), !self.browse_discover, None).clicked() {
                 self.browse_discover = false;
@@ -448,7 +440,7 @@ impl WakuApp {
                     self.retry_latest(&src);
                 }
                 ui.label(
-                    RichText::new(tr("or pick another source above", "หรือเลือกแหล่งอื่นด้านบน"))
+                    RichText::new(tr("Try another source", "โปรดลองแหล่งอื่น"))
                         .color(MUTED),
                 );
             });
@@ -474,7 +466,7 @@ impl WakuApp {
 
     pub fn search_page(&mut self, ui: &mut Ui) {
         let focus = std::mem::take(&mut self.search_focus);
-        let bar = widgets::search_bar(ui, &mut self.search_box, tr("Search anime on every source…", "ค้นหาอนิเมะจากทุกแหล่ง…"), focus);
+        let bar = widgets::search_bar(ui, &mut self.search_box, tr("Search anime", "ค้นหาอนิเมะ"), focus);
         let now = ui.input(|i| i.time);
         if bar.submitted {
             let q = self.search_box.clone();
@@ -514,7 +506,7 @@ impl WakuApp {
                     RichText::new(format!(
                         "{}  {}",
                         icon::IMAGE_SQUARE,
-                        crate::trf!("Looking for {name} {ep} at {at} — open it below", "กำลังหา {name} {ep} นาที {at} — เปิดเรื่องจากผลด้านล่าง")
+                        crate::trf!("{name} {ep} at {at}", "{name} {ep} นาที {at}")
                     ))
                     .color(ACCENT_HI),
                 );
@@ -581,7 +573,7 @@ impl WakuApp {
                 widgets::empty(
                     ui,
                     icon::MAGNIFYING_GLASS,
-                    tr("Type a title — English, Romaji or Thai. Results appear as you type.", "พิมพ์ชื่อเรื่อง — อังกฤษ / โรมาจิ / ไทย ผลลัพธ์จะขึ้นระหว่างพิมพ์"),
+                    tr("Search in English, romaji or Thai", "ค้นหาด้วยชื่อไทย อังกฤษ หรือโรมาจิ"),
                 );
             }
             return;
@@ -592,7 +584,7 @@ impl WakuApp {
         if pending > 0 {
             widgets::loading(
                 ui,
-                &trf!("Searching {pending} source(s)…", "กำลังค้นใน {pending} แหล่ง…"),
+                &trf!("Searching {pending} source(s)…", "กำลังค้นหาจาก {pending} แหล่ง…"),
             );
         }
 
@@ -629,8 +621,8 @@ impl WakuApp {
                 ui,
                 icon::MAGNIFYING_GLASS,
                 tr(
-                    "Not found on any source — try another spelling",
-                    "ไม่พบในทุกแหล่ง — ลองสะกดแบบอื่น",
+                    "No results. Try a different spelling.",
+                    "ไม่พบผลลัพธ์ ลองสะกดแบบอื่น",
                 ),
             );
         }
@@ -646,476 +638,258 @@ impl WakuApp {
         }
     }
 
-    // ------------------------------------------------------------ library
-
-    pub fn my_list_page(&mut self, ui: &mut Ui) {
-        ui.label(RichText::new(tr("My List", "รายการของฉัน")).font(bold(28.0)));
-        ui.add_space(12.0);
-        if self.lib.my_list.is_empty() {
-            widgets::empty(
-                ui,
-                icon::BOOKMARK_SIMPLE,
-                tr(
-                    "Nothing here yet — press “+ My List” on a title",
-                    "ยังไม่มีเรื่องในรายการ — กด “+ รายการของฉัน” ในหน้าเรื่อง",
-                ),
-            );
-            return;
-        }
-        let cards: Vec<_> = self.lib.my_list.iter().filter(|c| self.shown_source(&c.source)).cloned().collect();
-        self.grid_of(ui, &cards, true);
-    }
-
-    pub fn history_page(&mut self, ui: &mut Ui) {
-        ui.horizontal(|ui| {
-            ui.label(RichText::new(tr("History", "ประวัติการดู")).font(bold(28.0)));
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if !self.lib.history.is_empty()
-                    && widgets::ghost_button(
-                        ui,
-                        &format!("{}  {}", icon::TRASH, tr("Clear history", "ล้างประวัติ")),
-                    )
-                    .clicked()
-                {
-                    self.lib.history.clear();
-                    self.lib.save();
-                }
-            });
-        });
-        ui.add_space(12.0);
-        if self.lib.history.is_empty() {
-            widgets::empty(
-                ui,
-                icon::CLOCK_COUNTER_CLOCKWISE,
-                tr("No watch history yet", "ยังไม่มีประวัติการดู"),
-            );
-            return;
-        }
-        let hist: Vec<_> = self.lib.history.iter().filter(|h| self.shown_source(&h.card.source)).cloned().collect();
-        let mut open = None;
-        card_grid(ui, &hist, |ui, h| {
-            let sub = format!(
-                "{} · {}",
-                i18n::ep_name_num(h.ep_num, if h.dub { "(Dub)" } else { &h.ep_label }),
-                i18n::ago(h.when)
-            );
-            self.draw_card(ui, &h.card, &sub, &mut open);
-        });
-        if let Some(a) = open {
-            self.apply_card_act(a);
-        }
-    }
-
     // ------------------------------------------------------------ settings
 
     pub fn settings_page(&mut self, ui: &mut Ui) {
+        use widgets::{group, setting, toggle};
+        ui.set_max_width(820.0);
         ui.label(RichText::new(tr("Settings", "ตั้งค่า")).font(bold(28.0)));
-        ui.add_space(14.0);
         let mut changed = false;
 
-        card_frame().show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.label(RichText::new(tr("General", "ทั่วไป")).font(bold(18.0)));
-            ui.add_space(6.0);
-            egui::Grid::new("general_settings")
-                .num_columns(2)
-                .spacing([28.0, 12.0])
-                .show(ui, |ui| {
-                    ui.label(format!("{}  {}", icon::TRANSLATE, tr("Language", "ภาษา")));
-                    let cur = i18n::lang();
-                    let mut pick = cur;
-                    egui::ComboBox::from_id_salt("language")
-                        .selected_text(cur.native())
-                        .show_ui(ui, |ui| {
-                            for l in Lang::ALL {
-                                ui.selectable_value(&mut pick, l, l.native());
-                            }
-                        });
-                    if pick != cur {
-                        self.set_language(pick);
-                    }
-                    ui.end_row();
-
-                    ui.label(tr("Titles", "ชื่อเรื่อง"));
-                    let cur = self.settings.title_lang.clone();
-                    let name = |k: &str| match k {
-                        "romaji" => tr("Romaji (AniList)", "โรมาจิ (AniList)"),
-                        "site" => tr("As on the site", "ตามเว็บ"),
-                        _ => tr("English (AniList)", "อังกฤษ (AniList)"),
-                    };
-                    egui::ComboBox::from_id_salt("title_lang").selected_text(name(&cur)).show_ui(ui, |ui| {
-                        for k in ["english", "romaji", "site"] {
-                            if ui.selectable_value(&mut self.settings.title_lang, k.to_string(), name(k)).changed() {
-                                changed = true;
-                            }
-                        }
-                    });
-                    ui.end_row();
-
-                    ui.label(tr("Metadata", "ข้อมูลเรื่อง"));
-                    if ui
-                        .checkbox(&mut self.settings.fetch_meta, tr("Fetch covers, banners, synopses and episode titles (AniList · Kitsu · Jikan)", "ดึงปก ภาพพื้นหลัง เรื่องย่อ และชื่อตอน (AniList · Kitsu · Jikan)"))
-                        .changed()
-                    {
-                        changed = true;
-                    }
-                    ui.end_row();
-
-                    ui.label(format!("{}  Discord", icon::DISCORD_LOGO));
-                    ui.vertical(|ui| {
-                        if ui.checkbox(&mut self.settings.discord_presence, tr("Show what I'm watching on Discord (Rich Presence)", "แสดงเรื่องที่กำลังดูใน Discord (Rich Presence)")).changed() {
-                            changed = true;
-                        }
-                        if self.settings.discord_presence {
-                            ui.horizontal(|ui| {
-                                ui.label(RichText::new(tr("Application ID", "Application ID")).color(MUTED));
-                                if ui.add(egui::TextEdit::singleline(&mut self.settings.discord_app_id).hint_text("123456789012345678").desired_width(200.0)).changed() {
-                                    changed = true;
-                                }
-                            });
-                            ui.label(
-                                RichText::new(tr(
-                                    "discord.com/developers › New Application › name it \"Waku\" (that name shows as \"Watching Waku\") › copy the Application ID here. Discord must be running on this PC.",
-                                    "discord.com/developers › New Application › ตั้งชื่อว่า \"Waku\" (ชื่อนี้จะขึ้นว่า \"Watching Waku\") › คัดลอก Application ID มาวางที่นี่ — ต้องเปิด Discord บนเครื่องนี้ไว้",
-                                ))
-                                .size(11.5)
-                                .color(DIM),
-                            );
-                        }
-                    });
-                    ui.end_row();
-
-                    ui.label(format!("{}  {}", icon::USERS_THREE, tr("Watch party", "ดูด้วยกัน")));
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new(tr("My name", "ชื่อของฉัน")).color(MUTED));
-                        if ui.add(egui::TextEdit::singleline(&mut self.settings.party_name).hint_text(tr("Viewer", "ผู้ชม")).desired_width(160.0)).changed() {
-                            changed = true;
-                        }
-                    });
-                    ui.end_row();
-
-                    ui.label(format!("{}  {}", icon::HEARTBEAT, tr("Sources", "แหล่ง")));
-                    if widgets::ghost_button(ui, &format!("{}  {}", icon::ARROW_RIGHT, tr("Source health page", "หน้าสถานะแหล่ง"))).clicked() {
-                        self.go(crate::app::Page::Sources);
-                    }
-                    ui.end_row();
-
-                    ui.label(tr("On Air", "ตารางฉาย"));
-                    if ui.checkbox(&mut self.settings.show_adult, tr("Show 18+ titles", "แสดงเรื่อง 18+")).changed() {
-                        changed = true;
-                    }
-                    ui.end_row();
-
-                    ui.label(tr("UI scale", "ขนาด UI"));
-                    if ui
-                        .add(
-                            egui::Slider::new(&mut self.settings.ui_scale, 0.8..=1.6)
-                                .step_by(0.05)
-                                .fixed_decimals(2),
-                        )
-                        .changed()
-                    {
-                        self.ctx.set_zoom_factor(self.settings.ui_scale);
-                        changed = true;
-                    }
-                    ui.end_row();
-                });
-        });
-        ui.add_space(14.0);
-
-        card_frame().show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            self.updates_section(ui);
-        });
-        ui.add_space(14.0);
-
-        card_frame().show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.label(RichText::new(tr("Playback", "การเล่น")).font(bold(18.0)));
-            ui.label(RichText::new(tr("Videos always play at the sharpest quality the site offers.", "วิดีโอจะเล่นที่ความคมชัดสูงสุดที่เว็บมีให้เสมอ")).size(12.5).color(MUTED));
-            ui.add_space(6.0);
-            egui::Grid::new("play_settings").num_columns(2).spacing([28.0, 12.0]).show(ui, |ui| {
-                ui.label(tr("Play in", "เล่นด้วย"));
-                ui.horizontal(|ui| {
-                    for (k, en, th) in [("builtin", "Built-in player (rmp)", "ตัวเล่นในแอป (rmp)"), ("external", "External player", "โปรแกรมภายนอก")] {
-                        if ui.selectable_label(self.settings.player == k, tr(en, th)).clicked() {
-                            self.settings.player = k.to_string();
-                            changed = true;
-                        }
+        group(ui, tr("General", "ทั่วไป"), |ui| {
+            setting(ui, icon::TRANSLATE, tr("Language", "ภาษา"), "", |ui| {
+                let cur = i18n::lang();
+                let mut pick = cur;
+                egui::ComboBox::from_id_salt("language").selected_text(cur.native()).show_ui(ui, |ui| {
+                    for l in Lang::ALL {
+                        ui.selectable_value(&mut pick, l, l.native());
                     }
                 });
-                ui.end_row();
-
-                if self.settings.player != "external" && rmp_egui::engine_problem().is_some() {
-                    ui.label(tr("Player", "ตัวเล่น"));
-                    ui.vertical(|ui| {
-                        match rmp_egui::engine_problem() {
-                        None => {
-                            ui.label(RichText::new(format!("{} {}", icon::CHECK_CIRCLE, tr("libmpv found: GPU decoding, all codecs, styled Thai subtitles, 7.1 / passthrough audio", "พบ libmpv: ถอดรหัสด้วย GPU, รองรับทุก codec, ซับไทยแบบมีสไตล์, เสียง 7.1 / passthrough"))).size(12.5).color(GOOD));
-                        }
-                        Some(why) => {
-                            ui.label(RichText::new(format!("{} {}", icon::WARNING, tr("libmpv is missing — playing with the basic Windows engine (fewer formats, some sources will not play).", "ไม่มี libmpv — ตอนนี้เล่นด้วยเอนจินพื้นฐานของ Windows (รองรับฟอร์แมตน้อยกว่า บางแหล่งจะเล่นไม่ได้)"))).size(12.5).color(WARN));
-                            ui.horizontal(|ui| {
-                                if self.libmpv_loading {
-                                    ui.spinner();
-                                    ui.label(RichText::new(tr("Downloading libmpv (about 30 MB)…", "กำลังดาวน์โหลด libmpv (ประมาณ 30 MB)…")).size(12.5).color(MUTED));
-                                } else {
-                                    if widgets::primary_button(ui, &format!("{}  {}", icon::DOWNLOAD_SIMPLE, tr("Download libmpv", "ดาวน์โหลด libmpv"))).clicked() {
-                                        self.download_libmpv();
-                                    }
-                                    ui.label(RichText::new(tr("or put libmpv-2.dll next to the program yourself", "หรือวาง libmpv-2.dll ไว้ข้างโปรแกรมเอง")).size(12.0).color(DIM)).on_hover_text(why);
-                                }
-                            });
-                        }
-                    }
-                    });
-                    ui.end_row();
+                if pick != cur {
+                    self.set_language(pick);
                 }
-                    ui.label(tr("Languages", "ภาษา"));
-                    ui.vertical(|ui| {
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new(tr("Audio", "เสียง")).color(MUTED));
-                            if ui.add(egui::TextEdit::singleline(&mut self.settings.audio_langs).desired_width(220.0).background_color(PANEL).hint_text("Japanese, Thai")).lost_focus() {
-                                changed = true;
-                            }
-                            ui.label(RichText::new(tr("Subtitles", "ซับ")).color(MUTED));
-                            if ui.add(egui::TextEdit::singleline(&mut self.settings.sub_langs).desired_width(220.0).background_color(PANEL).hint_text("Thai, English  /  off")).lost_focus() {
-                                changed = true;
-                            }
-                        });
-                    });
-                    ui.end_row();
-
-                    ui.label(tr("Episodes", "ตอน"));
-                    ui.horizontal(|ui| {
-                        changed |= ui.checkbox(&mut self.settings.autoplay_next, tr("Play the next episode automatically", "เล่นตอนถัดไปอัตโนมัติ")).changed();
-                        changed |= ui.checkbox(&mut self.settings.auto_skip, tr("Skip openings and endings automatically (AniSkip)", "ข้ามเพลงเปิด/ปิดอัตโนมัติ (AniSkip)")).changed();
-                        changed |= ui.checkbox(&mut self.settings.resume, tr("Resume where I stopped", "เล่นต่อจากที่ดูค้างไว้")).changed();
-                    });
-                    ui.end_row();
-                ui.label(tr("Auto switch source", "สลับแหล่งอัตโนมัติ"));
-                if ui
-                    .checkbox(
-                        &mut self.settings.auto_failover,
-                        tr("If every server of a source fails, play the same episode from another source", "ถ้าทุกเซิร์ฟเวอร์ของแหล่งนี้เปิดไม่ได้ ให้หาตอนเดียวกันจากแหล่งอื่นแล้วเล่นต่อ"),
-                    )
-                    .changed()
-                {
+            });
+            setting(ui, icon::TEXT_AA, tr("Anime titles", "ชื่ออนิเมะ"), "", |ui| {
+                let cur = self.settings.title_lang.clone();
+                let name = |k: &str| match k {
+                    "romaji" => tr("Romaji", "โรมาจิ"),
+                    "site" => tr("As on the site", "ตามเว็บไซต์"),
+                    _ => tr("English", "อังกฤษ"),
+                };
+                egui::ComboBox::from_id_salt("title_lang").selected_text(name(&cur)).show_ui(ui, |ui| {
+                    for k in ["english", "romaji", "site"] {
+                        changed |= ui.selectable_value(&mut self.settings.title_lang, k.to_string(), name(k)).changed();
+                    }
+                });
+            });
+            setting(ui, icon::MAGNIFYING_GLASS_PLUS, tr("Display size", "ขนาดการแสดงผล"), "", |ui| {
+                let mut scale = self.settings.ui_scale;
+                egui::ComboBox::from_id_salt("ui_scale").selected_text(format!("{:.0}%", scale * 100.0)).show_ui(ui, |ui| {
+                    for k in [0.8, 0.9, 1.0, 1.1, 1.25, 1.4, 1.6] {
+                        ui.selectable_value(&mut scale, k, format!("{:.0}%", k * 100.0));
+                    }
+                });
+                if scale != self.settings.ui_scale {
+                    self.settings.ui_scale = scale;
+                    self.ctx.set_zoom_factor(scale);
                     changed = true;
                 }
-                ui.end_row();
             });
-            ui.add_space(6.0);
-            egui::CollapsingHeader::new(RichText::new(tr("Advanced", "ขั้นสูง")).color(MUTED)).id_salt("adv_play").show(ui, |ui| {
-                egui::Grid::new("play_settings_adv").num_columns(2).spacing([28.0, 12.0]).show(ui, |ui| {
-                    if self.settings.player != "external" {
-                    ui.label(tr("Engine", "เอนจิน"));
-                    ui.vertical(|ui| {
-                        ui.horizontal(|ui| {
-                            for (k, en, th) in [("auto", "Automatic", "อัตโนมัติ"), ("mpv", "libmpv", "libmpv"), ("native", "Windows (Media Foundation)", "Windows (Media Foundation)")] {
-                                if ui.selectable_label(self.settings.engine == k, tr(en, th)).clicked() {
-                                    self.settings.engine = k.to_string();
-                                    changed = true;
-                                }
-                            }
-                        });
-                    });
-                    ui.end_row();
+        });
 
-                    ui.label(tr("Hardware decoding", "ถอดรหัสด้วยฮาร์ดแวร์"));
-                    egui::ComboBox::from_id_salt("hwdec").selected_text(self.settings.hwdec.clone()).show_ui(ui, |ui| {
-                        for k in ["auto-safe", "auto", "d3d11va", "d3d11va-copy", "nvdec", "dxva2-copy", "no"] {
-                            if ui.selectable_value(&mut self.settings.hwdec, k.to_string(), k).changed() {
-                                changed = true;
-                            }
-                        }
-                    });
-                    ui.end_row();
-
-                    ui.label(tr("Audio output", "เสียงออก"));
-                    ui.vertical(|ui| {
-                        let mut stereo = self.settings.audio_channels == "stereo";
-                        if ui.checkbox(&mut stereo, tr("Mix surround (5.1 / 7.1) down to stereo — for headphones / TV speakers", "รวมเสียงรอบทิศ (5.1 / 7.1) เป็นสเตอริโอ — สำหรับหูฟัง / ลำโพงทีวี")).changed() {
-                            self.settings.audio_channels = if stereo { "stereo".into() } else { "auto".into() };
-                            changed = true;
-                        }
-                        let mut pt = !self.settings.audio_passthrough.is_empty();
-                        if ui.checkbox(&mut pt, tr("Send Dolby / DTS / TrueHD untouched to an AV receiver (passthrough)", "ส่ง Dolby / DTS / TrueHD ไปที่ AV receiver โดยตรง (passthrough)")).changed() {
-                            self.settings.audio_passthrough = if pt { "ac3,eac3,dts-hd,truehd".into() } else { String::new() };
-                            changed = true;
-                        }
-                    });
-                    ui.end_row();
-
-                    }
-                ui.label(tr("External player", "โปรแกรมภายนอก"));
-                ui.horizontal(|ui| {
-                    let r = ui.add(egui::TextEdit::singleline(&mut self.settings.player_cmd).desired_width(320.0).background_color(PANEL).hint_text("mpv  /  C:\\mpv\\mpv.exe"));
-                    if r.lost_focus() {
-                        changed = true;
-                        self.check_player();
-                    }
-                    match self.player_ok {
-                        None => {
-                            ui.add(egui::Spinner::new().size(14.0));
-                        }
-                        Some(true) => {
-                            ui.label(RichText::new(format!("{} {}", icon::CHECK_CIRCLE, tr("Ready", "พร้อมใช้"))).color(GOOD));
-                        }
-                        Some(false) => {
-                            ui.label(
-                                RichText::new(format!("{} {}", icon::WARNING, tr("Not found — put mpv.exe in an mpv\\ folder next to the app", "ไม่พบ — วาง mpv.exe ไว้ในโฟลเดอร์ mpv\\ ข้างโปรแกรม")))
-                                    .color(BAD),
-                            );
-                        }
+        group(ui, tr("Playback", "การเล่น"), |ui| {
+            let s = &mut self.settings;
+            changed |= toggle(ui, icon::FAST_FORWARD, tr("Skip openings and endings", "ข้ามเพลงเปิดและเพลงปิดอัตโนมัติ"), "", &mut s.auto_skip);
+            changed |= toggle(ui, icon::SKIP_FORWARD, tr("Autoplay next episode", "เล่นตอนถัดไปอัตโนมัติ"), "", &mut s.autoplay_next);
+            changed |= toggle(ui, icon::CLOCK_CLOCKWISE, tr("Resume playback", "เล่นต่อจากที่ค้างไว้"), "", &mut s.resume);
+            changed |= toggle(ui, icon::SHUFFLE, tr("Switch sources automatically", "สลับแหล่งอัตโนมัติ"), tr("When the selected source is unavailable", "เมื่อแหล่งที่เลือกใช้งานไม่ได้"), &mut s.auto_failover);
+            for (glyph, title, hint, value) in [
+                (icon::SPEAKER_HIGH, tr("Audio languages", "ภาษาเสียง"), "Japanese, Thai", &mut s.audio_langs),
+                (icon::SUBTITLES, tr("Subtitle languages", "ภาษาคำบรรยาย"), "Thai, English", &mut s.sub_langs),
+            ] {
+                setting(ui, glyph, title, "", |ui| changed |= ui.add(egui::TextEdit::singleline(value).desired_width(200.0).hint_text(hint)).lost_focus());
+            }
+            if s.player != "external"
+                && let Some(why) = rmp_egui::engine_problem()
+            {
+                setting(ui, icon::WARNING, tr("Video component missing", "ขาดส่วนประกอบสำหรับเล่นวิดีโอ"), tr("Some videos will not play without libmpv", "วิดีโอบางรายการจะเล่นไม่ได้หากไม่มี libmpv"), |ui| {
+                    if self.libmpv_loading {
+                        ui.spinner();
+                    } else if widgets::primary_button(ui, tr("Download (30 MB)", "ดาวน์โหลด (30 MB)")).on_hover_text(why).clicked() {
+                        self.download_libmpv();
                     }
                 });
-                ui.end_row();
+            }
+        });
 
-                ui.label(tr("Quality", "คุณภาพ"));
-                egui::ComboBox::from_id_salt("quality").selected_text(self.settings.quality.clone()).show_ui(ui, |ui| {
-                    for q in ["best", "1080p", "720p", "480p", "360p", "worst"] {
-                        if ui.selectable_value(&mut self.settings.quality, q.to_string(), q).changed() {
-                            changed = true;
-                        }
-                    }
+        group(ui, tr("Privacy", "ความเป็นส่วนตัว"), |ui| {
+            changed |= toggle(ui, icon::EYE_SLASH, tr("Pause history", "หยุดบันทึกประวัติ"), tr("Watch and search history is not saved", "ไม่เก็บประวัติการดูและการค้นหา"), &mut self.settings.incognito);
+            changed |= toggle(ui, icon::DISCORD_LOGO, tr("Show activity on Discord", "แสดงกิจกรรมบน Discord"), "", &mut self.settings.discord_presence);
+            if self.settings.discord_presence {
+                setting(ui, icon::HASH, "Application ID", tr("Create one at discord.com/developers", "สร้างได้ที่ discord.com/developers"), |ui| {
+                    changed |= ui.add(egui::TextEdit::singleline(&mut self.settings.discord_app_id).hint_text("123456789012345678").desired_width(200.0)).changed();
                 });
-                ui.end_row();
+            }
+        });
 
-                });
+        group(ui, tr("Sources", "แหล่งที่มา"), |ui| {
+            self.adult_toggle(ui);
+            changed |= toggle(ui, icon::CALENDAR_DOTS, tr("18+ titles in On Air", "แสดงเรื่อง 18+ ในตารางฉาย"), "", &mut self.settings.show_adult);
+            if widgets::action(ui, icon::HEARTBEAT, tr("Source status", "สถานะแหล่งที่มา"), "", TEXT) {
+                self.go(crate::app::Page::Sources);
+            }
+            Frame::new().inner_margin(Margin::symmetric(16, 10)).show(ui, |ui| {
+                egui::CollapsingHeader::new(RichText::new(tr("Manage sources", "จัดการแหล่งที่มา")).size(15.0)).id_salt("sources").show(ui, |ui| self.source_list(ui));
+            });
+        });
+
+        group(ui, tr("Updates", "อัปเดต"), |ui| self.updates_section(ui));
+
+        group(ui, tr("Other", "อื่น ๆ"), |ui| {
+            if widgets::action(ui, icon::FOLDER_OPEN, tr("Data folder", "โฟลเดอร์ข้อมูล"), "", TEXT) {
+                open_path(&waku_core::profile::config_dir());
+            }
+            Frame::new().inner_margin(Margin::symmetric(16, 10)).show(ui, |ui| {
+                egui::CollapsingHeader::new(RichText::new(tr("Advanced", "ขั้นสูง")).size(15.0)).id_salt("advanced").show(ui, |ui| changed |= self.advanced(ui));
             });
         });
         if changed {
             self.settings.save();
         }
+    }
 
-        ui.add_space(14.0);
-        card_frame().show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
-                ui.label(RichText::new(tr("Sources", "แหล่งอนิเมะ")).font(bold(18.0)));
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if widgets::ghost_button(ui, &format!("{}  {}", icon::ARROWS_CLOCKWISE, tr("Reload sources", "โหลดแหล่งใหม่"))).clicked() {
-                        self.reload_sources();
-                    }
-                    if widgets::ghost_button(ui, &format!("{}  {}", icon::FOLDER_OPEN, tr("Open sources.toml", "เปิด sources.toml"))).clicked() {
-                        open_path(&waku_core::profile::config_dir());
-                    }
-                    if widgets::ghost_button(ui, &format!("{}  {}", icon::BROADCAST, tr("Check status", "ตรวจสถานะ"))).clicked() {
-                        self.refresh_health();
-                    }
-                });
-            });
-            ui.label(
-                RichText::new(tr(
-                    "Failover order = order of this list (use the arrows). Domains and selectors are edited in sources.toml.",
-                    "ลำดับการสลับแหล่ง = ลำดับในรายการนี้ (กดลูกศรเพื่อเลื่อน) แก้โดเมน / selector ได้ในไฟล์ sources.toml",
-                ))
-                .size(12.5)
-                .color(MUTED),
-            );
-            ui.add_space(8.0);
-            self.adult_toggle(ui);
-            ui.add_space(8.0);
-
-            let mut order: Vec<String> = self.settings.source_order.clone();
-            for s in self.mgr.sources() {
-                if !order.iter().any(|x| x == s.id()) {
-                    order.push(s.id().to_string());
+    fn advanced(&mut self, ui: &mut Ui) -> bool {
+        use widgets::{setting, toggle};
+        let mut changed = false;
+        let mut choose = |ui: &mut Ui, id: &str, value: &mut String, all: &[(&str, &str)]| {
+            let name = all.iter().find(|a| a.0 == value).map_or(value.as_str(), |a| a.1).to_string();
+            egui::ComboBox::from_id_salt(id).selected_text(name).show_ui(ui, |ui| {
+                for (k, name) in all {
+                    changed |= ui.selectable_value(value, k.to_string(), *name).changed();
                 }
+            });
+        };
+        let s = &mut self.settings;
+        setting(ui, icon::PLAY_CIRCLE, tr("Player", "โปรแกรมเล่นวิดีโอ"), "", |ui| choose(ui, "player", &mut s.player, &[("builtin", tr("Built-in", "ในแอป")), ("external", tr("External", "โปรแกรมภายนอก"))]));
+        if s.player != "external" {
+            setting(ui, icon::CPU, tr("Playback engine", "ระบบเล่นวิดีโอ"), "", |ui| choose(ui, "engine", &mut s.engine, &[("auto", tr("Automatic", "อัตโนมัติ")), ("mpv", "libmpv"), ("native", "Media Foundation")]));
+            let hw = ["auto-safe", "auto", "d3d11va", "d3d11va-copy", "nvdec", "dxva2-copy", "no"].map(|k| (k, k));
+            setting(ui, icon::GRAPHICS_CARD, tr("Hardware decoding", "ถอดรหัสด้วยฮาร์ดแวร์"), "", |ui| choose(ui, "hwdec", &mut s.hwdec, &hw));
+        }
+        let q = [("best", tr("Best", "สูงสุด")), ("1080p", "1080p"), ("720p", "720p"), ("480p", "480p"), ("360p", "360p"), ("worst", tr("Lowest", "ต่ำสุด"))];
+        setting(ui, icon::MONITOR, tr("Quality", "คุณภาพ"), "", |ui| choose(ui, "quality", &mut s.quality, &q));
+        if s.player != "external" {
+            let mut stereo = s.audio_channels == "stereo";
+            if toggle(ui, icon::HEADPHONES, tr("Downmix surround to stereo", "แปลงเสียงรอบทิศทางเป็นสเตอริโอ"), "", &mut stereo) {
+                s.audio_channels = if stereo { "stereo".into() } else { "auto".into() };
+                changed = true;
             }
-            order.retain(|id| self.mgr.get(id).is_some());
-            let mut swap: Option<(usize, usize)> = None;
-            let mut test: Option<String> = None;
+            let mut pt = !s.audio_passthrough.is_empty();
+            if toggle(ui, icon::SPEAKER_HIFI, tr("Dolby / DTS passthrough", "ส่งสัญญาณ Dolby / DTS โดยตรง"), "", &mut pt) {
+                s.audio_passthrough = if pt { "ac3,eac3,dts-hd,truehd".into() } else { String::new() };
+                changed = true;
+            }
+        } else {
+            let state = match self.player_ok {
+                None => "",
+                Some(true) => tr("Ready", "พร้อมใช้งาน"),
+                Some(false) => tr("Player not found", "ไม่พบโปรแกรม"),
+            };
+            let mut check = false;
+            setting(ui, icon::TERMINAL_WINDOW, tr("Player path", "ตำแหน่งโปรแกรม"), state, |ui| check = ui.add(egui::TextEdit::singleline(&mut self.settings.player_cmd).desired_width(260.0).hint_text("C:\\mpv\\mpv.exe")).lost_focus());
+            if check {
+                changed = true;
+                self.check_player();
+            }
+        }
+        changed |= toggle(ui, icon::DATABASE, tr("Anime details from AniList, Kitsu and Jikan", "ข้อมูลอนิเมะจาก AniList, Kitsu และ Jikan"), "", &mut self.settings.fetch_meta);
+        setting(ui, icon::GITHUB_LOGO, tr("Update repository", "ที่เก็บสำหรับอัปเดต"), "", |ui| changed |= ui.add(egui::TextEdit::singleline(&mut self.settings.update_repo).hint_text("owner/repo").desired_width(200.0)).changed());
+        changed
+    }
 
-            for (i, id) in order.iter().enumerate() {
-                let Some(src) = self.mgr.get(id) else { continue };
-                Frame::new().fill(PANEL).corner_radius(CornerRadius::same(6)).inner_margin(Margin::symmetric(12, 8)).show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new(format!("{}", i + 1)).color(DIM).monospace());
-                        ui.label(RichText::new(icon::CIRCLE).size(11.0).color(self.health_of(id)));
-                        ui.label(RichText::new(src.name()).font(bold(15.0)));
-                        ui.label(RichText::new(src.base()).size(12.5).color(MUTED));
-                        let st = match self.health.get(id.as_str()) {
-                            None if self.health_loading => tr("checking…", "กำลังตรวจ…").to_string(),
-                            None => "—".to_string(),
-                            Some(h) if h.ok => format!("{} ms", h.latency_ms),
-                            Some(h) => truncate(&crate::app::first_line(h.error.as_deref().unwrap_or("error")), 60),
-                        };
-                        ui.label(RichText::new(st).size(12.5).color(MUTED));
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui
-                                .small_button(format!("{}  {}", icon::FLASK, tr("Test", "ทดสอบ")))
-                                .on_hover_text(tr("latest → title page → player → stream", "ล่าสุด → หน้าเรื่อง → player → สตรีม"))
-                                .clicked()
-                            {
-                                test = Some(id.clone());
-                            }
-                            if i + 1 < order.len() && ui.small_button(icon::CARET_DOWN).clicked() {
-                                swap = Some((i, i + 1));
-                            }
-                            if i > 0 && ui.small_button(icon::CARET_UP).clicked() {
-                                swap = Some((i, i - 1));
-                            }
-                        });
+    /// The sources in the order they are used, each with a test.
+    fn source_list(&mut self, ui: &mut Ui) {
+        ui.horizontal(|ui| {
+            if widgets::ghost_button(ui, &format!("{}  {}", icon::BROADCAST, tr("Check status", "ตรวจสถานะ"))).clicked() {
+                self.refresh_health();
+            }
+            if widgets::ghost_button(ui, &format!("{}  {}", icon::ARROWS_CLOCKWISE, tr("Reload", "โหลดใหม่"))).clicked() {
+                self.reload_sources();
+            }
+        });
+        ui.add_space(6.0);
+        let mut order: Vec<String> = self.settings.source_order.clone();
+        for s in self.mgr.sources() {
+            if !order.iter().any(|x| x == s.id()) {
+                order.push(s.id().to_string());
+            }
+        }
+        order.retain(|id| self.mgr.get(id).is_some());
+        let mut swap: Option<(usize, usize)> = None;
+        let mut test: Option<String> = None;
+
+        for (i, id) in order.iter().enumerate() {
+            let Some(src) = self.mgr.get(id) else { continue };
+            Frame::new().fill(PANEL).corner_radius(CornerRadius::same(6)).inner_margin(Margin::symmetric(12, 8)).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(format!("{}", i + 1)).color(DIM).monospace());
+                    ui.label(RichText::new(icon::CIRCLE).size(11.0).color(self.health_of(id)));
+                    ui.label(RichText::new(src.name()).font(bold(15.0)));
+                    ui.label(RichText::new(src.base()).size(12.5).color(MUTED));
+                    let st = match self.health.get(id.as_str()) {
+                        None if self.health_loading => tr("checking…", "กำลังตรวจ…").to_string(),
+                        None => "—".to_string(),
+                        Some(h) if h.ok => format!("{} ms", h.latency_ms),
+                        Some(h) => truncate(&crate::app::first_line(h.error.as_deref().unwrap_or("error")), 60),
+                    };
+                    ui.label(RichText::new(st).size(12.5).color(MUTED));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .small_button(format!("{}  {}", icon::FLASK, tr("Test", "ทดสอบ")))
+                            .on_hover_text(tr("Test this source", "ทดสอบแหล่งนี้"))
+                            .clicked()
+                        {
+                            test = Some(id.clone());
+                        }
+                        if i + 1 < order.len() && ui.small_button(icon::CARET_DOWN).clicked() {
+                            swap = Some((i, i + 1));
+                        }
+                        if i > 0 && ui.small_button(icon::CARET_UP).clicked() {
+                            swap = Some((i, i - 1));
+                        }
                     });
-                    if !src.note().is_empty() {
-                        ui.label(RichText::new(src.note()).size(12.0).color(DIM));
-                    }
-                    if let Some(d) = self.diag.get(id.as_str()) {
-                        ui.add_space(4.0);
-                        match d {
-                            None => widgets::loading(ui, tr("Testing…", "กำลังทดสอบ…")),
-                            Some(steps) => {
-                                for s in steps {
-                                    let (g, c) = if s.ok { (icon::CHECK_CIRCLE, GOOD) } else { (icon::X_CIRCLE, BAD) };
-                                    ui.horizontal_wrapped(|ui| {
-                                        ui.label(RichText::new(g).color(c));
-                                        ui.label(RichText::new(i18n::step(&s.name)).strong());
-                                        ui.label(RichText::new(&s.detail).color(MUTED));
+                });
+                if let Some(d) = self.diag.get(id.as_str()) {
+                    ui.add_space(4.0);
+                    match d {
+                        None => widgets::loading(ui, tr("Testing…", "กำลังทดสอบ…")),
+                        Some(steps) => {
+                            for s in steps {
+                                let (g, c) = if s.ok { (icon::CHECK_CIRCLE, GOOD) } else { (icon::X_CIRCLE, BAD) };
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(RichText::new(g).color(c));
+                                    ui.label(RichText::new(i18n::step(&s.name)).strong());
+                                    ui.label(RichText::new(&s.detail).color(MUTED));
+                                });
+                                if !s.trace.is_empty() {
+                                    egui::CollapsingHeader::new(RichText::new(tr("details", "รายละเอียด")).size(12.0).color(DIM)).id_salt((id, &s.name)).show(ui, |ui| {
+                                        for t in &s.trace {
+                                            ui.label(RichText::new(t).monospace().size(11.5).color(MUTED));
+                                        }
                                     });
-                                    if !s.trace.is_empty() {
-                                        egui::CollapsingHeader::new(RichText::new(tr("details", "รายละเอียด")).size(12.0).color(DIM)).id_salt((id, &s.name)).show(ui, |ui| {
-                                            for t in &s.trace {
-                                                ui.label(RichText::new(t).monospace().size(11.5).color(MUTED));
-                                            }
-                                        });
-                                    }
                                 }
                             }
                         }
                     }
-                });
-                ui.add_space(4.0);
-            }
-            if let Some((a, b)) = swap {
-                order.swap(a, b);
-                self.settings.source_order = order;
-                self.settings.save();
-            } else if self.settings.source_order != order {
-                self.settings.source_order = order;
-            }
-            if let Some(id) = test {
-                self.run_diag(&id);
-            }
-            for p in self.mgr.profiles().iter().filter(|p| !p.enabled) {
-                let n = &p.name;
-                ui.label(RichText::new(format!("{}  {}", icon::CIRCLE, trf!("{n} — disabled (enabled = false)", "{n} — ปิดอยู่ (enabled = false)"))).size(12.5).color(DIM));
-            }
-        });
-
-        ui.add_space(16.0);
-        let dir = waku_core::profile::config_dir().display().to_string();
-        let (h, l) = (self.lib.history.len(), self.lib.my_list.len());
-        ui.label(
-            RichText::new(trf!(
-                "Data folder: {dir}  ·  history {h}  ·  my list {l}",
-                "ข้อมูลเก็บที่ {dir}  ·  ประวัติ {h} เรื่อง  ·  รายการของฉัน {l} เรื่อง"
-            ))
-            .size(12.0)
-            .color(DIM),
-        );
+                }
+            });
+            ui.add_space(4.0);
+        }
+        if let Some((a, b)) = swap {
+            order.swap(a, b);
+            self.settings.source_order = order;
+            self.settings.save();
+        } else if self.settings.source_order != order {
+            self.settings.source_order = order;
+        }
+        if let Some(id) = test {
+            self.run_diag(&id);
+        }
+        for p in self.mgr.profiles().iter().filter(|p| !p.enabled) {
+            let n = &p.name;
+            ui.label(RichText::new(format!("{}  {}", icon::CIRCLE, trf!("{n} (disabled)", "{n} (ปิดใช้งาน)"))).size(12.5).color(DIM));
+        }
     }
 }
 
@@ -1138,46 +912,31 @@ impl WakuApp {
     /// Settings › Sources: the 18+ (hentai) sources switch. Turning it on asks for the age first; either way the
     /// sources are loaded again (off = only the main ones connect at start).
     fn adult_toggle(&mut self, ui: &mut Ui) {
-        let n = self.mgr.adult_count();
         let mut on = self.settings.adult_sources;
-        ui.horizontal(|ui| {
-            if widgets::switch(ui, &mut on).changed() {
-                if on {
-                    on = false;
-                    self.adult_confirm = true; // asked below
-                } else {
-                    self.settings.adult_sources = false;
-                    self.settings.save();
-                    self.reload_sources();
-                }
+        if widgets::toggle(ui, icon::PROHIBIT, tr("Adult content (18+)", "เนื้อหา 18+"), "", &mut on) {
+            if on {
+                self.adult_confirm = true; // asked below
+            } else {
+                self.settings.adult_sources = false;
+                self.settings.save();
+                self.reload_sources();
             }
-            ui.vertical(|ui| {
-                ui.label(RichText::new(crate::trf!("18+ sources (hentai) · {n}", "แหล่ง 18+ (hentai) · {n} แหล่ง")).strong());
-                ui.label(
-                    RichText::new(tr(
-                        "Off: only the main sources connect when the app opens, and 18+ titles stay out of Continue Watching / My List / History.",
-                        "ปิด: เปิดแอปจะเชื่อมต่อแค่แหล่งหลัก และเรื่อง 18+ จะไม่โผล่ใน ดูต่อ / รายการของฉัน / ประวัติ",
-                    ))
-                    .size(12.0)
-                    .color(MUTED),
-                );
-            });
-        });
+        }
         if self.adult_confirm {
             let mut close = false;
             let m = egui::Modal::new(egui::Id::new("adult-confirm"))
                 .frame(Frame::new().fill(PANEL).stroke(egui::Stroke::new(1.0, LINE)).corner_radius(CornerRadius::same(16)).inner_margin(Margin::same(22)))
                 .show(ui.ctx(), |ui| {
                     ui.set_width(420.0);
-                    ui.label(RichText::new(format!("{}  {}", icon::WARNING, tr("Adult content", "เนื้อหาสำหรับผู้ใหญ่"))).font(bold(18.0)).color(WARN));
+                    ui.label(RichText::new(format!("{}  {}", icon::WARNING, tr("Confirm your age", "ยืนยันอายุ"))).font(bold(18.0)).color(WARN));
                     ui.add_space(8.0);
                     ui.label(tr(
-                        "These sources show sexually explicit anime (hentai). Turn them on only if you are 18 or older and it is legal where you live.",
-                        "แหล่งเหล่านี้มีอนิเมะที่มีเนื้อหาทางเพศโจ่งแจ้ง (hentai) เปิดใช้เฉพาะเมื่อคุณอายุ 18 ปีขึ้นไป และถูกกฎหมายในที่ที่คุณอยู่",
+                        "These sources contain sexually explicit content for adults aged 18 or older. Only turn them on where this is legal.\n\n18+ titles are not synced to your account.",
+                        "เนื้อหาในหมวดนี้มีภาพทางเพศ เหมาะสำหรับผู้ที่มีอายุ 18 ปีขึ้นไปเท่านั้น และเปิดใช้ได้เฉพาะในพื้นที่ที่กฎหมายอนุญาต\n\nรายการและประวัติของเนื้อหา 18+ จะไม่ถูกซิงก์ไปยังบัญชี",
                     ));
                     ui.add_space(14.0);
                     ui.horizontal(|ui| {
-                        if widgets::play_button(ui, tr("I am 18 or older — turn on", "ฉันอายุ 18 ปีขึ้นไป — เปิดเลย")).clicked() {
+                        if widgets::play_button(ui, tr("I am 18 or older", "อายุ 18 ปีขึ้นไป")).clicked() {
                             self.settings.adult_sources = true;
                             self.settings.save();
                             close = true;

@@ -1,5 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <full-backup-content>
     <include domain="file" path="config" />
+    <exclude domain="file" path="config/account.json" />
     <include domain="sharedpref" path="." />
 </full-backup-content>

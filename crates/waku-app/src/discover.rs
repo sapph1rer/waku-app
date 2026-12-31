@@ -148,7 +148,7 @@ impl WakuApp {
 
         // row 1: title, sort
         ui.horizontal(|ui| {
-            let r = ui.add(egui::TextEdit::singleline(&mut f.search).hint_text(tr("Title (optional)", "ชื่อเรื่อง (ไม่ใส่ก็ได้)")).desired_width(260.0));
+            let r = ui.add(egui::TextEdit::singleline(&mut f.search).hint_text(tr("Title", "ชื่อเรื่อง")).desired_width(260.0));
             if r.changed() {
                 self.discover.typed_at = Some(now);
             }
@@ -258,7 +258,7 @@ impl WakuApp {
             return;
         }
         if items.is_empty() && !self.discover.loading && self.discover.error.is_none() {
-            widgets::empty(ui, icon::FUNNEL, tr("Nothing matches these filters", "ไม่มีเรื่องที่ตรงกับตัวกรองนี้"));
+            widgets::empty(ui, icon::FUNNEL, tr("No matching anime", "ไม่พบอนิเมะที่ตรงกัน"));
             return;
         }
         let mut pick: Option<AnimeMeta> = None;

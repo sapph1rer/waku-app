@@ -96,8 +96,8 @@ impl WakuApp {
         });
         ui.label(
             RichText::new(tr(
-                "Counted from everything the app does (last 60 tries of each). Middle time of the successful tries; colours: green fast, yellow slow, red very slow.",
-                "นับจากทุกครั้งที่แอปใช้งานจริง (60 ครั้งล่าสุดของแต่ละอย่าง) เวลาเป็นค่ากลางของครั้งที่สำเร็จ สี: เขียวเร็ว เหลืองช้า แดงช้ามาก",
+                "Median response time over the last 60 requests",
+                "ค่ากลางของเวลาตอบสนองจากการใช้งาน 60 ครั้งล่าสุด",
             ))
             .size(12.5)
             .color(MUTED),

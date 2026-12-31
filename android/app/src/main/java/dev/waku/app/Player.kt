@@ -193,7 +193,7 @@ fun PlayerScreen(nav: Nav, route: Route.Play) {
         var recorded = false
         var dropped = false
         val dead = HashSet<String>() // servers often share one address
-        val meta = MediaMetadata.Builder().setTitle("${detail.getString("title")} · ${ep.getString("label")}").setArtist("Waku")
+        val meta = MediaMetadata.Builder().setTitle("${detail.getString("title")} · ${ep.epName()}").setArtist("Waku")
             .setArtworkUri(detail.str("poster")?.let(Uri::parse)).build()
 
         /** Plays the stream until the episode ends (true) or none of its links work (false). */
@@ -210,7 +210,7 @@ fun PlayerScreen(nav: Nav, route: Route.Play) {
             for (c in if (wanted == null) tries else tries.sortedByDescending { it.optInt("height") == wanted }) {
                 if (c.getString("url") in dead) continue
                 player.playWhenReady = !slept
-                var event = runCatching { engine.open(c, position, meta) { status = "ไม่มีอินเทอร์เน็ต รอเชื่อมต่อใหม่…" } }.getOrElse { if (it is CancellationException) throw it; it.message ?: "error" }
+                var event = runCatching { engine.open(c, position, meta) { status = "ไม่มีอินเทอร์เน็ต กำลังเชื่อมต่อใหม่…" } }.getOrElse { if (it is CancellationException) throw it; it.message ?: "error" }
                 val ok = event == "ready" || event == "ended"
                 runCatching { Core.ask("report", "url" to c.getString("url"), "ok" to ok) }
                 if (!ok) {
@@ -225,7 +225,7 @@ fun PlayerScreen(nav: Nav, route: Route.Play) {
                 runCatching { Core.ask("reportSource", "source" to used, "ok" to true) }
                 if (used != source && notified != "$index $used") {
                     notified = "$index $used"
-                    Toast.makeText(context, "$source เล่นตอนนี้ไม่ได้ สลับไป $used", Toast.LENGTH_LONG).show()
+                    Toast.makeText(context, "เปลี่ยนไปใช้ $used", Toast.LENGTH_LONG).show()
                 }
                 if (!recorded) {
                     recorded = true
@@ -238,12 +238,12 @@ fun PlayerScreen(nav: Nav, route: Route.Play) {
                 lastError = event
                 dropped = true
                 position = player.currentPosition
-                status = "สตรีมหลุด กำลังลองลิงก์อื่น…"
+                status = "การเชื่อมต่อขัดข้อง กำลังลองใหม่…"
             }
             return false
         }
 
-        status = "กำลังหาเซิร์ฟเวอร์ของ ${ep.getString("label")}…"
+        status = "กำลังโหลด ${ep.epName()}…"
         var done = false
         forced?.let { done = tryStream(it) }
         // links read from the page first; the hidden browser takes up to 25 s a server, so only two of those
@@ -271,22 +271,22 @@ fun PlayerScreen(nav: Nav, route: Route.Play) {
         // it failed a moment ago: another site first, this one only when nobody else has the episode
         val avoid = !done && !asked && runCatching { Core.ask("isDown", "source" to source) == true }.getOrDefault(false)
         if (avoid) {
-            status = "$source เพิ่งเล่นไม่ได้ กำลังหาจากเว็บอื่น…"
+            status = "กำลังค้นหาแหล่งอื่น…"
             done = others()
         }
         if (!done) done = own()
         // it was playing: links expire, so ask the site for new ones and go on from the same place
         if (!done && dropped) done = own()
-        if (!done && engine.waitForNetwork { status = "ไม่มีอินเทอร์เน็ต รอเชื่อมต่อใหม่…" }) done = own()
+        if (!done && engine.waitForNetwork { status = "ไม่มีอินเทอร์เน็ต กำลังเชื่อมต่อใหม่…" }) done = own()
         if (!done) gone(source)
         if (!done && !avoid) {
-            status = "กำลังหาตอนเดียวกันจากเว็บอื่น…"
+            status = "กำลังค้นหาแหล่งอื่น…"
             done = others()
         }
         if (!done) {
             failed = true
             cause = lastError
-            status = "หาลิงก์ที่เล่นได้ไม่เจอ\n${friendly(lastError.lineSequence().first())}\nลองเปลี่ยนเซิร์ฟเวอร์ที่ปุ่มบนขวา หรือกดลองใหม่"
+            status = "ไม่สามารถเล่นวิดีโอนี้ได้\n${friendly(lastError.lineSequence().first())}"
         } else {
             save(ended = true)
             if (sleep != SLEEP_EPISODE && Prefs.autoNext && index + 1 < route.episodes.size) go(index + 1)
@@ -402,15 +402,15 @@ fun PlayerScreen(nav: Nav, route: Route.Play) {
                 IconButton({ nav.back() }) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "กลับ", tint = Color.White) }
                 Column(Modifier.weight(1f)) {
                     Text(detail.getString("title"), color = Color.White, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    Text(listOfNotNull(episode.getString("label"), server?.str("source"), server?.str("server")).joinToString(" · "), color = Muted, fontSize = 12.sp)
+                    Text(listOfNotNull(episode.epName(), server?.str("source"), server?.str("server")).joinToString(" · "), color = Muted, fontSize = 12.sp)
                 }
-                IconButton({ activity.enterPictureInPictureMode(pipParams()) }) { Icon(Icons.Default.PictureInPictureAlt, "ภาพเล็ก") }
+                IconButton({ activity.enterPictureInPictureMode(pipParams()) }) { Icon(Icons.Default.PictureInPictureAlt, "ภาพซ้อนภาพ") }
                 Menu(Icons.Default.Dns, "เซิร์ฟเวอร์", { menus += it }, servers.map { it.getString("server") to { retry(it, null) } } + ("ข้อมูลการเล่น" to { info = true }))
                 Menu(if (sleep == 0) Icons.Outlined.Bedtime else Icons.Default.Bedtime, "ตั้งเวลาปิด", { menus += it }, SLEEP.map { (m, name) ->
                     (if (m == sleep && m != 0) "✓ $name" else name) to { sleep = m }
                 }, if (sleep != 0) Accent else Color.White)
                 val heights = links.mapNotNull { it.optInt("height").takeIf { h -> h > 0 } }.distinct()
-                if (heights.size > 1) Menu(Icons.Default.HighQuality, "ความชัด", { menus += it }, heights.map { h -> "${h}p" to { retry(server, h) } })
+                if (heights.size > 1) Menu(Icons.Default.HighQuality, "คุณภาพ", { menus += it }, heights.map { h -> "${h}p" to { retry(server, h) } })
             }
             }
         }
@@ -466,7 +466,7 @@ object Background {
 }
 
 private const val SLEEP_EPISODE = -1
-private val SLEEP = listOf(0 to "ไม่ตั้งเวลา", SLEEP_EPISODE to "หยุดเมื่อจบตอนนี้", 15 to "อีก 15 นาที", 30 to "อีก 30 นาที", 60 to "อีก 1 ชั่วโมง")
+private val SLEEP = listOf(0 to "ปิด", SLEEP_EPISODE to "เมื่อจบตอน", 15 to "15 นาที", 30 to "30 นาที", 60 to "1 ชั่วโมง")
 
 @Composable
 private fun Menu(icon: ImageVector, label: String, opened: (Int) -> Unit, items: List<Pair<String, () -> Unit>>, tint: Color = Color.White) {

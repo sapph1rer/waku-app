@@ -52,11 +52,6 @@ impl SourceManager {
         m
     }
 
-    /// How many 18+ sources the rules have (loaded or not).
-    pub fn adult_count(&self) -> usize {
-        self.profiles.iter().filter(|p| p.adult && p.enabled).count()
-    }
-
     /// The site address of a source.
     pub fn base(&self, id: &str) -> Option<&str> {
         self.profiles.iter().find(|p| p.id == id).map(|p| p.base.as_str())
@@ -65,6 +60,11 @@ impl SourceManager {
     /// Is this an 18+ source (whether it is loaded or not)?
     pub fn is_adult(&self, id: &str) -> bool {
         self.profiles.iter().any(|p| p.adult && p.id == id)
+    }
+
+    /// Is this source id, page address or key about an 18+ source? Those shows never go to the account's server.
+    pub fn is_private(&self, s: &str) -> bool {
+        self.profiles.iter().filter(|p| p.adult).any(|p| p.id == s || p.base.split('/').nth(2).is_some_and(|host| !host.is_empty() && s.contains(host)))
     }
 
     fn load_all() -> Self {

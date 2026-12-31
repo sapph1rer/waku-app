@@ -105,6 +105,10 @@ pub enum Msg {
     Scene(Result<Vec<waku_core::meta::tracemoe::SceneHit>, String>),
     /// the picture behind a link was downloaded (for the picture search)
     SceneBytes(Result<Vec<u8>, String>),
+    /// an account request is done
+    Account(Result<(), String>),
+    /// a sync with the account's server is done
+    Synced(Result<Box<waku_core::account::Synced>, String>),
     /// a background job panicked (details in crash.log)
     Crashed,
     /// a Source health test finished
@@ -155,6 +159,7 @@ pub enum Page {
     Downloads,
     Sources,
     Settings,
+    Profile,
 }
 
 #[derive(Default)]
@@ -217,6 +222,7 @@ pub struct WakuApp {
     pub mgr: Arc<SourceManager>,
     pub settings: Settings,
     pub lib: Library,
+    pub acct: crate::account::AccountUi,
     pub tx: Sender<Msg>,
     rx: Receiver<Msg>,
     pub images: Images,
@@ -274,6 +280,9 @@ pub struct WakuApp {
     pub hint_tried: std::collections::HashSet<String>,
     /// the "are you 18?" question of the 18+ sources switch is up
     pub adult_confirm: bool,
+    pub list_ui: crate::library::ListUi,
+    /// asking before the history is cleared
+    pub clearing: bool,
     /// cards without a picture whose series page was looked at for one
     pub poster_tried: std::collections::HashSet<String>,
     pub identify: Option<crate::metaui::IdentifyState>,
@@ -365,6 +374,7 @@ impl WakuApp {
             mgr,
             settings,
             lib: Library::load(),
+            acct: crate::account::AccountUi::load(),
             tx,
             rx,
             images,
@@ -413,6 +423,8 @@ impl WakuApp {
             meta_queue: crate::metaui::start_meta_worker(&cc.egui_ctx, tx_meta),
             hint_tried: Default::default(),
             adult_confirm: false,
+            list_ui: Default::default(),
+            clearing: false,
             poster_tried: Default::default(),
             identify: None,
             identify_seq: 0,
@@ -483,7 +495,7 @@ impl WakuApp {
     /// Remember a search the user committed to (Enter, or opening one of its results).
     pub fn remember_search(&mut self, q: &str) {
         let q = q.trim();
-        if q.chars().count() < 2 {
+        if q.chars().count() < 2 || self.settings.incognito {
             return;
         }
         let r = &mut self.settings.recent_searches;
@@ -737,8 +749,8 @@ impl WakuApp {
     pub fn start_play(&mut self, detail: &AnimeDetail, ep: &Episode, forced: Option<Stream>, builtin: bool) -> u64 {
         if !builtin && self.play.as_ref().is_some_and(|p| p.running) {
             self.notify(tr(
-                "Another episode is opening — close the player first",
-                "กำลังเปิดตอนอื่นอยู่ — ปิด player ก่อน",
+                "Another episode is already opening",
+                "กำลังเปิดตอนอื่นอยู่",
             ));
             return 0;
         }
@@ -770,7 +782,7 @@ impl WakuApp {
             let view_source = detail.source.clone();
             // hand one stream to the player; Err = stop everything (player missing / closed)
             let attempt = |d: &AnimeDetail, e: &Episode, st: &Stream, v: &waku_core::Variant| -> Result<PlayOutcome, String> {
-                let t = format!("{} — {}", d.title, i18n::ep_name(e));
+                let t = format!("{} · {}", d.title, i18n::ep_name(e));
                 if !builtin {
                     let r = player::play(&s.player_cmd, st, v, &t).map_err(|e| format!("{e:#}"));
                     if matches!(r, Ok(PlayOutcome::Played)) {
@@ -821,8 +833,8 @@ impl WakuApp {
                         if builtin && st.rank == StreamRank::Unknown && waku_core::http::browser().is_some() {
                             let sv = st.server.clone();
                             send(PlayEvt::Status(trf!(
-                                "{sv}: reading the player page …",
-                                "{sv}: กำลังอ่านหน้า player …"
+                                "Loading {sv}…",
+                                "กำลังโหลด {sv}…"
                             )));
                             match mgr.deepen(&st) {
                                 Some(d) => st = d,
@@ -853,8 +865,8 @@ impl WakuApp {
                             Ok(PlayOutcome::LoadFailed) => {
                                 let sv = &st.server;
                                 send(PlayEvt::Status(trf!(
-                                    "{sv} failed to load, trying the next one",
-                                    "{sv} เปิดไม่ได้ ลองตัวถัดไป"
+                                    "{sv} is unavailable, trying another server",
+                                    "{sv} ใช้งานไม่ได้ กำลังลองเซิร์ฟเวอร์อื่น"
                                 )))
                             }
                             Err(err) => return Err(format!("{err:#}")),
@@ -865,8 +877,8 @@ impl WakuApp {
             let try_source = |d: &AnimeDetail, e: &Episode| -> Result<bool, String> {
                 let (src, en) = (sname(&d.source), i18n::ep_name(e));
                 send(PlayEvt::Status(trf!(
-                    "[{src}] finding servers for {en} …",
-                    "[{src}] กำลังหาเซิร์ฟเวอร์ของ {en} …"
+                    "Loading {en} from {src}…",
+                    "กำลังโหลด {en} จาก {src}…"
                 )));
                 match mgr.streams(&d.source, &e.url) {
                     Ok((streams, _)) => try_streams(d, e, streams),
@@ -893,8 +905,8 @@ impl WakuApp {
                 }
                 send(PlayEvt::Status(
                     tr(
-                        "Looking for the same title on other sources …",
-                        "กำลังหาเรื่องเดียวกันจากแหล่งอื่น …",
+                        "Searching other sources…",
+                        "กำลังค้นหาแหล่งอื่น…",
                     )
                     .into(),
                 ));
@@ -937,8 +949,8 @@ impl WakuApp {
                 Ok(true) => send(PlayEvt::Finished),
                 Ok(false) => send(PlayEvt::Failed(
                     tr(
-                        "No server on any source could be opened. Try choosing a server or another source.",
-                        "ทุกเซิร์ฟเวอร์/ทุกแหล่งเปิดไม่ได้ ลองเลือกเซิร์ฟเวอร์เองหรือดูแหล่งอื่น",
+                        "This episode is unavailable right now. Try another source.",
+                        "ไม่สามารถเล่นตอนนี้ได้ โปรดลองแหล่งอื่น",
                     )
                     .into(),
                 )),
@@ -966,8 +978,8 @@ impl WakuApp {
                 Msg::Libmpv(res) => {
                     self.libmpv_loading = false;
                     match res {
-                        Ok(()) if rmp_egui::reload_engine() => self.notify(tr("libmpv installed — the built-in player now uses it", "ติดตั้ง libmpv แล้ว — player ในตัวจะใช้ทันที")),
-                        Ok(()) => self.notify(tr("libmpv was downloaded but could not be loaded", "ดาวน์โหลด libmpv แล้วแต่โหลดไม่สำเร็จ")),
+                        Ok(()) if rmp_egui::reload_engine() => self.notify(tr("libmpv installed", "ติดตั้ง libmpv แล้ว")),
+                        Ok(()) => self.notify(tr("Could not load libmpv", "โหลด libmpv ไม่สำเร็จ")),
                         Err(e) => self.notify(format!("{}: {}", tr("libmpv download failed", "ดาวน์โหลด libmpv ไม่สำเร็จ"), first_line(&e))),
                     }
                 }
@@ -1094,8 +1106,10 @@ impl WakuApp {
                 Msg::Party(w) => self.on_party(w),
                 Msg::Update { manual, res } => self.on_update(manual, res),
                 Msg::Installed(res) => self.on_installed(res),
+                Msg::Account(r) => self.on_account(r),
+                Msg::Synced(r) => self.on_synced(r),
                 Msg::Crashed => {
-                    self.notify(tr("Something went wrong in the background (saved to crash.log) — try again", "เกิดข้อผิดพลาดเบื้องหลัง (บันทึกไว้ใน crash.log) — ลองใหม่อีกครั้ง").to_string());
+                    self.notify(tr("Something went wrong. Please try again.", "เกิดข้อผิดพลาด โปรดลองอีกครั้ง").to_string());
                 }
                 Msg::SourcesUpdate { manual, res } => self.on_sources_update(manual, res),
                 Msg::PartyClosed => self.party_closed(),
@@ -1145,18 +1159,20 @@ impl WakuApp {
                 let _ = card; // history is written once the episode really plays (PlayEvt::Played / player progress)
             }
             PlayEvt::Played { card, ep } => {
-                self.lib.watched(&card, ep.num, &ep.label, &ep.url, ep.dub);
+                if !self.settings.incognito {
+                    self.lib.watched(&card, ep.num, &ep.label, &ep.url, ep.dub);
+                }
             }
             PlayEvt::Finished => {
                 p.running = false;
                 p.ok = Some(true);
                 p.lines
-                    .push(tr("Player closed", "ปิด player แล้ว").into());
+                    .push(tr("Player closed", "ปิดวิดีโอแล้ว").into());
             }
             PlayEvt::Failed(e) if e == crate::playerview::CLOSED => {
                 p.running = false;
                 p.ok = Some(true);
-                p.lines.push(tr("Player closed", "ปิด player แล้ว").into());
+                p.lines.push(tr("Player closed", "ปิดวิดีโอแล้ว").into());
             }
             PlayEvt::Failed(e) => {
                 p.running = false;
@@ -1200,25 +1216,26 @@ impl WakuApp {
         egui::ScrollArea::vertical().auto_shrink([false, false]).scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden).show(ui, |ui| {
         ui.vertical_centered(|ui| {
             ui.add_space(14.0);
-            // app logo (round, with an accent ring); click = home
+            // the user's picture; click = profile, like the phone
             let (r, resp) = ui.allocate_exact_size(vec2(46.0, 46.0), egui::Sense::click());
-            let tex = self.logo_texture().id();
             let hv = ui.ctx().animate_bool_with_time(resp.id, resp.hovered(), 0.15);
             // centred on whole pixels, so the ring is even all round
             let ppp = ui.ctx().pixels_per_point();
             let c = egui::pos2((r.center().x * ppp).round() / ppp, (r.center().y * ppp).round() / ppp);
             let rad = 21.0 + hv;
-            ui.painter().circle_filled(c, rad + 2.5, ACCENT.gamma_multiply(0.85 + 0.15 * hv));
-            widgets::circle_image(ui.painter(), tex, c, rad, Color32::WHITE);
-            if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                self.page = Page::Home;
+            if self.page == Page::Profile {
+                ui.painter().circle_filled(c, rad + 2.5, ACCENT);
+            }
+            self.paint_avatar(ui.painter(), c, rad);
+            if resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tr("Profile", "โปรไฟล์")).clicked() {
+                self.go(Page::Profile);
             }
             ui.add_space(42.0);
 
             let items = [
                 (Page::Search, icon::MAGNIFYING_GLASS, tr("Search", "ค้นหา")),
                 (Page::Home, icon::HOUSE, tr("Home", "หน้าแรก")),
-                (Page::Browse, icon::SQUARES_FOUR, tr("Browse", "เรียกดู")),
+                (Page::Browse, icon::SQUARES_FOUR, tr("Browse", "สำรวจ")),
                 (Page::MyList, icon::BOOKMARK_SIMPLE, tr("My List", "รายการ")),
                 (
                     Page::History,
@@ -1263,8 +1280,8 @@ impl WakuApp {
                     .sense(egui::Sense::click()),
                 )
                 .on_hover_text(tr(
-                    "Sources online — click for the Source health page",
-                    "แหล่งที่ออนไลน์ — คลิกเพื่อดูสถานะแหล่ง",
+                    "Sources online",
+                    "แหล่งที่ออนไลน์",
                 ));
             if hr.clicked() {
                 self.refresh_health();
@@ -1300,7 +1317,7 @@ impl WakuApp {
             ui.vertical(|ui| {
                 ui.label(
                     RichText::new(format!(
-                        "{} — {}",
+                        "{} · {}",
                         waku_core::text::truncate(&p.title, 60),
                         p.ep_label
                     ))
@@ -1443,25 +1460,25 @@ pub fn friendly_error(e: &str) -> String {
     if low.contains("cloudflare") {
         if waku_core::http::browser().is_some() {
             tr(
-                "This site is behind a Cloudflare check that could not be passed right now. Try again in a moment.",
-                "เว็บนี้มีด่านตรวจของ Cloudflare ที่ยังผ่านไม่ได้ตอนนี้ ลองใหม่อีกครั้งในอีกสักครู่",
+                "This site could not verify the connection. Try again in a moment.",
+                "เว็บไซต์ยืนยันการเชื่อมต่อไม่สำเร็จ โปรดลองอีกครั้งในอีกสักครู่",
             )
             .into()
         } else {
             tr(
-                "This site is behind a Cloudflare check. Waku needs its browser helper (waku-browser.exe next to waku.exe) to open it.",
-                "เว็บนี้มีด่านตรวจของ Cloudflare ต้องมีตัวช่วยเบราว์เซอร์ (waku-browser.exe ข้าง waku.exe) จึงจะเปิดได้",
+                "This site needs waku-browser.exe, which is missing. Reinstall Waku to restore it.",
+                "ไม่พบ waku-browser.exe ซึ่งจำเป็นสำหรับเว็บไซต์นี้ โปรดติดตั้ง Waku ใหม่",
             )
             .into()
         }
     } else if low.contains("404") {
-        tr("This page no longer exists on the site.", "หน้านี้ไม่มีอยู่บนเว็บแล้ว").into()
+        tr("This page is no longer available.", "หน้านี้ไม่มีอยู่แล้ว").into()
     } else if low.contains("timed out") || low.contains("timeout") || low.contains("connect") || low.contains("dns") {
-        tr("The site did not answer. Check your connection or try again.", "เว็บไม่ตอบสนอง ตรวจสอบอินเทอร์เน็ตหรือลองใหม่").into()
+        tr("The site is not responding. Check your connection and try again.", "เว็บไซต์ไม่ตอบสนอง โปรดตรวจสอบอินเทอร์เน็ตแล้วลองอีกครั้ง").into()
     } else if low.contains("no player") || low.contains("no server") {
-        tr("No playable server was found for this episode on this site.", "ไม่พบเซิร์ฟเวอร์ที่เล่นได้ของตอนนี้ในเว็บนี้").into()
+        tr("This episode is not available from this source.", "ตอนนี้ไม่พร้อมใช้งานจากแหล่งนี้").into()
     } else if low.contains("http 5") {
-        tr("The site is having problems right now (server error).", "เว็บมีปัญหาอยู่ในขณะนี้ (server error)").into()
+        tr("The site is temporarily unavailable.", "เว็บไซต์ขัดข้องชั่วคราว").into()
     } else {
         first_line(e)
     }
@@ -1491,6 +1508,7 @@ impl WakuApp {
                     "Downloads" => Page::Downloads,
                     "Sources" => Page::Sources,
                     "Settings" => Page::Settings,
+                    "Profile" => Page::Profile,
                     _ => Page::Home,
                 }
             }
@@ -1613,7 +1631,7 @@ impl WakuApp {
                 let status = if upd_wait {
                     tr("Checking for updates…", "กำลังตรวจหาอัปเดต…").to_string()
                 } else {
-                    trf!("Connecting to sources  {done}/{total}", "กำลังเชื่อมต่อแหล่ง  {done}/{total}")
+                    trf!("Connecting  {done}/{total}", "กำลังเชื่อมต่อ  {done}/{total}")
                 };
                 p.text(c + vec2(0.0, r + 104.0), egui::Align2::CENTER_CENTER, status, regular(13.0), MUTED.gamma_multiply(a));
                 // spinner: an arc that runs round
@@ -1712,12 +1730,17 @@ impl eframe::App for WakuApp {
         }
     }
 
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.account_exit();
+    }
+
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.dev_command();
         self.images.pump(&ctx);
         self.drain();
         self.discord_tick();
+        self.account_tick();
         let splash_ctx = ctx.clone();
 
         // the built-in player takes the whole window while it is open
@@ -1816,6 +1839,7 @@ impl eframe::App for WakuApp {
                             Page::Downloads => self.downloads_page(ui),
                             Page::Sources => self.sources_page(ui),
                             Page::Settings => self.settings_page(ui),
+                            Page::Profile => self.profile_page(ui),
                         });
                     });
             });
@@ -1823,6 +1847,7 @@ impl eframe::App for WakuApp {
         self.server_modal(&ctx);
         self.party_ui(&ctx);
         self.identify_modal(&ctx);
+        self.group_modals(&ctx);
         self.scene_dialog(&ctx);
         self.toast(&ctx);
         self.splash(&splash_ctx);

@@ -40,7 +40,7 @@ import java.io.ByteArrayOutputStream
 private suspend fun shrink(context: Context, uri: Uri): String = withContext(Dispatchers.IO) {
     fun decode(o: BitmapFactory.Options) = context.contentResolver.openInputStream(uri).use { BitmapFactory.decodeStream(it, null, o) }
     val size = BitmapFactory.Options().apply { inJustDecodeBounds = true }.also { decode(it) }
-    val picture = decode(BitmapFactory.Options().apply { inSampleSize = (maxOf(size.outWidth, size.outHeight) / 800).coerceAtLeast(1) }) ?: error("เปิดรูปนี้ไม่ได้")
+    val picture = decode(BitmapFactory.Options().apply { inSampleSize = (maxOf(size.outWidth, size.outHeight) / 800).coerceAtLeast(1) }) ?: error("ไม่สามารถเปิดรูปนี้ได้")
     val out = ByteArrayOutputStream()
     picture.compress(Bitmap.CompressFormat.JPEG, 88, out)
     Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP)
@@ -79,15 +79,15 @@ fun SceneScreen(nav: Nav) {
                 ) {
                     if (image != null) AsyncImage(image, "รูปที่เลือก", Modifier.fillMaxWidth().aspectRatio(16f / 9f), contentScale = ContentScale.Fit)
                     else Icon(Icons.Outlined.AddPhotoAlternate, null, Modifier.padding(top = 36.dp).size(56.dp), Accent)
-                    Text(if (image == null) "แตะเพื่อเลือกภาพ" else "แตะเพื่อเปลี่ยนภาพ", fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(top = 14.dp))
+                    Text(if (image == null) "เลือกรูปภาพ" else "เปลี่ยนรูปภาพ", fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(top = 14.dp))
                     Text(
-                        "ใช้ภาพแคปจากในเรื่อง เต็มเฟรม จะแม่นที่สุด ภาพวาดแฟนอาร์ตและโปสเตอร์มักหาไม่เจอ", color = Muted, fontSize = 13.sp, lineHeight = 20.sp,
+                        "ใช้ภาพหน้าจอจากอนิเมะเพื่อผลลัพธ์ที่แม่นยำ", color = Muted, fontSize = 13.sp, lineHeight = 20.sp,
                         textAlign = androidx.compose.ui.text.style.TextAlign.Center, modifier = Modifier.padding(start = 24.dp, end = 24.dp, top = 4.dp, bottom = 24.dp),
                     )
                 }
             }
             item("privacy") {
-                Text("ภาพที่เลือกจะถูกย่อแล้วส่งไปค้นที่ trace.moe แอปไม่เก็บและไม่ส่งไปที่อื่น", color = Muted, fontSize = 12.sp, modifier = Modifier.padding(horizontal = 8.dp))
+                Text("รูปภาพจะถูกส่งไปค้นหาที่ trace.moe", color = Muted, fontSize = 12.sp, modifier = Modifier.padding(horizontal = 8.dp))
             }
             val r = result
             when {
@@ -95,11 +95,11 @@ fun SceneScreen(nav: Nav) {
                 r == null -> item("busy") {
                     Column(Modifier.fillMaxWidth().padding(24.dp), Arrangement.spacedBy(12.dp), Alignment.CenterHorizontally) {
                         ContainedLoadingIndicator()
-                        Text("กำลังเทียบกับฉากในอนิเมะ…", color = Muted)
+                        Text("กำลังค้นหา…", color = Muted)
                     }
                 }
                 r.isFailure -> item("error") { Message(r.exceptionOrNull()?.message ?: "") { attempt++ } }
-                r.getOrThrow().isEmpty() -> item("none") { Empty(Icons.Outlined.ImageNotSupported, "ไม่พบฉากที่ตรงพอ", "ลองภาพอื่นจากเรื่องเดียวกัน ที่ไม่มีขอบดำหรือข้อความบังมาก", "เลือกภาพใหม่", ::pick) }
+                r.getOrThrow().isEmpty() -> item("none") { Empty(Icons.Outlined.ImageNotSupported, "ไม่พบฉากที่ตรงกัน", "ลองใช้ภาพที่ไม่มีขอบดำหรือข้อความบัง", "เลือกรูปอื่น", ::pick) }
                 else -> itemsIndexed(r.getOrThrow()) { i, h ->
                     val title = h.getString("title")
                     Row(

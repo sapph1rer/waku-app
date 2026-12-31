@@ -1,0 +1,12 @@
+# /etc/caddy/waku.caddyfile: TLS in front of waku-server. Installed by Waku's setup.sh.
+waku.ghostrelay.link {
+	header {
+		Strict-Transport-Security "max-age=31536000"
+		X-Content-Type-Options nosniff
+		-Server
+	}
+	request_body {
+		max_size 1MB
+	}
+	reverse_proxy 127.0.0.1:8090
+}

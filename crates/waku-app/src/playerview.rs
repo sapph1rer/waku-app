@@ -184,12 +184,12 @@ impl WakuApp {
             format!("{}: {host}", tr("Video host", "โฮสต์วิดีโอ")),
         ];
         if let Some(h) = cand.height {
-            info.push(format!("{}: {h}p", tr("Quality offered", "ความชัดที่เว็บให้")));
+            info.push(format!("{}: {h}p", tr("Quality", "คุณภาพ")));
         }
         let page = match &v.via {
             Some((c, _)) if cand.source == crate::dlpage::LOCAL => c.url.clone(),
             Some((c, _)) => {
-                info.push(tr("(switched here automatically: the first website did not play)", "(สลับมาเว็บนี้อัตโนมัติ เพราะเว็บแรกเล่นไม่ได้)").to_string());
+                info.push(tr("(switched automatically)", "(สลับอัตโนมัติ)").to_string());
                 c.url.clone()
             }
             None => v.detail.url.clone(),
@@ -221,7 +221,7 @@ impl WakuApp {
         if let Some(v) = self.view.as_mut() {
             if v.seq == seq {
                 v.reply = None;
-                let msg = format!("{}\n{}", tr("No working link was found for this episode.", "หาลิงก์ที่เล่นได้ของตอนนี้ไม่เจอ"), crate::app::first_line(err));
+                let msg = format!("{}\n{}", tr("This episode is unavailable right now.", "ไม่สามารถเล่นตอนนี้ได้"), crate::app::first_line(err));
                 v.view.show_error(msg);
             }
         }
@@ -276,7 +276,7 @@ impl WakuApp {
                     if let Some(v) = self.view.as_mut() {
                         v.seq = seq;
                     }
-                    self.notify(tr("Stream interrupted — reconnecting…", "สตรีมหลุด — กำลังเชื่อมต่อใหม่…"));
+                    self.notify(tr("Reconnecting…", "กำลังเชื่อมต่อใหม่…"));
                 } else {
                     let _ = error;
                 }
@@ -298,7 +298,7 @@ impl WakuApp {
                         force_hls: false,
                         headers: vec![],
                         direct: true,
-                        title: format!("{} — {}", d.title, i18n::ep_name(&e)),
+                        title: format!("{} · {}", d.title, i18n::ep_name(&e)),
                         source: crate::dlpage::LOCAL.into(),
                         server: tr("file on this PC", "ไฟล์ในเครื่อง").into(),
                         height: None,
@@ -365,17 +365,21 @@ impl WakuApp {
                         v.recorded.insert(index);
                         let (card, we) = v.via.clone().unwrap_or_else(|| (v.detail.card(), e.clone()));
                         waku_core::health::record_source(&card.source, true);
-                        self.lib.watched(&card, we.num, &we.label, &we.url, we.dub);
+                        if !self.settings.incognito {
+                            self.lib.watched(&card, we.num, &we.label, &we.url, we.dub);
+                        }
                         save = true;
                     }
-                    if let Some((_, we)) = v.via.as_ref().filter(|(_, we)| we.url != url && v.recorded.contains(&index)) {
+                    if let Some((_, we)) = v.via.as_ref().filter(|(_, we)| !self.settings.incognito && we.url != url && v.recorded.contains(&index)) {
                         // keep the position under the playing source's episode too (Continue resumes there)
                         self.lib.set_progress(&we.url, pos, dur, ended);
                     }
                     if save {
                         v.last_save = Instant::now();
                     }
-                    self.lib.set_progress(&url, pos, dur, ended);
+                    if !self.settings.incognito {
+                        self.lib.set_progress(&url, pos, dur, ended);
+                    }
                     if save {
                         self.lib.save();
                     }
@@ -416,6 +420,7 @@ impl WakuApp {
                 }
                 self.view = None;
                 self.lib.save();
+                self.acct.synced = None; // the other devices should know where we are
             }
         }
     }

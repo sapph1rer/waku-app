@@ -208,12 +208,18 @@ pub const RETIRED: &[(&str, &str)] =
 
 /// `%APPDATA%\waku` on Windows, `~/.config/waku` elsewhere.
 pub fn config_dir() -> PathBuf {
+    if let Some(p) = std::env::var_os("WAKU_DATA_DIR") {
+        return PathBuf::from(p).join("config"); // testing: away from the real library
+    }
     dirs::config_dir()
         .unwrap_or_else(std::env::temp_dir)
         .join("waku")
 }
 
 pub fn cache_dir() -> PathBuf {
+    if let Some(p) = std::env::var_os("WAKU_DATA_DIR") {
+        return PathBuf::from(p).join("cache"); // testing: away from the real library
+    }
     dirs::cache_dir()
         .unwrap_or_else(std::env::temp_dir)
         .join("waku")

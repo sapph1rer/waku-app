@@ -324,7 +324,7 @@ impl WakuApp {
                 let on_splash = self.upd.startup && self.splash_out.is_none() && !dev_build();
                 if newer && !manual && !on_splash {
                     let tag = r.tag.clone();
-                    self.notify(crate::trf!("Waku {tag} is out — Settings › Updates", "Waku {tag} ออกแล้ว — ไปที่ ตั้งค่า › อัปเดต"));
+                    self.notify(crate::trf!("Waku {tag} is available in Settings", "Waku {tag} พร้อมให้อัปเดตในหน้าตั้งค่า"));
                 }
                 self.upd.latest = Some(r);
             }
@@ -384,20 +384,19 @@ impl WakuApp {
                 if edited || !self.settings.auto_update_sources {
                     self.upd.sources_pending = Some((text, rev));
                     self.upd.sources_note = Some(crate::trf!(
-                        "New sources rules (revision {rev}) — your sources.toml was edited, so they wait in Settings › Updates",
-                        "มีกฎดึงข้อมูลใหม่ (รุ่น {rev}) — คุณแก้ sources.toml เองไว้ จึงรอให้กดใช้ใน ตั้งค่า › อัปเดต"
+                        "Source update {rev} is available in Settings",
+                        "มีอัปเดตแหล่งรุ่น {rev} ในหน้าตั้งค่า"
                     ));
                     if let Some(n) = self.upd.sources_note.clone() {
                         self.notify(n);
                     }
                 } else {
-                    self.apply_sources(&text, rev, false);
+                    self.apply_sources(&text, false);
                 }
             }
             Ok(None) => {
                 if manual {
-                    let (rev, _) = waku_core::profile::local_sources_state();
-                    self.upd.sources_note = Some(crate::trf!("Sources rules are up to date (revision {rev})", "กฎดึงข้อมูลเป็นรุ่นล่าสุดแล้ว (รุ่น {rev})"));
+                    self.upd.sources_note = Some(crate::i18n::tr("Sources are up to date", "แหล่งเป็นรุ่นล่าสุดแล้ว").to_string());
                 }
             }
             Err(e) => {
@@ -408,7 +407,7 @@ impl WakuApp {
         }
     }
 
-    pub fn apply_sources(&mut self, text: &str, rev: u32, backup: bool) {
+    pub fn apply_sources(&mut self, text: &str, backup: bool) {
         match waku_core::profile::apply_sources(text, backup) {
             Ok(saved) => {
                 self.upd.sources_pending = None;
@@ -416,9 +415,9 @@ impl WakuApp {
                 let note = match saved {
                     Some(b) => {
                         let b = b.display().to_string();
-                        crate::trf!("Sources rules updated to revision {rev} (your old file: {b})", "อัปเดตกฎดึงข้อมูลเป็นรุ่น {rev} แล้ว (ไฟล์เดิมสำรองไว้ที่ {b})")
+                        crate::trf!("Sources updated. Your previous file was saved as {b}", "อัปเดตแหล่งแล้ว ไฟล์เดิมสำรองไว้ที่ {b}")
                     }
-                    None => crate::trf!("Sources rules updated to revision {rev}", "อัปเดตกฎดึงข้อมูลเป็นรุ่น {rev} แล้ว"),
+                    None => crate::i18n::tr("Sources updated", "อัปเดตแหล่งแล้ว").to_string(),
                 };
                 self.upd.sources_note = Some(note.clone());
                 self.notify(note);
@@ -469,7 +468,7 @@ impl WakuApp {
             if widgets::secondary_button(ui, tr("Later", "ไว้ทีหลัง")).clicked() {
                 self.upd.later = true;
                 let tag = r.tag.clone();
-                self.notify(crate::trf!("Waku {tag} waits in Settings › Updates", "Waku {tag} รออยู่ใน ตั้งค่า › อัปเดต"));
+                self.notify(crate::trf!("Waku {tag} is available in Settings", "Waku {tag} พร้อมให้อัปเดตในหน้าตั้งค่า"));
             }
         });
     }
@@ -477,46 +476,37 @@ impl WakuApp {
     pub fn updates_section(&mut self, ui: &mut egui::Ui) {
         use crate::theme::*;
         use crate::widgets;
-        use egui::RichText;
         use egui_phosphor::regular as icon;
-        ui.label(RichText::new(tr("Updates", "อัปเดต")).font(bold(18.0)));
-        ui.add_space(6.0);
-        let mut changed = false;
-        ui.horizontal(|ui| {
-            ui.label(RichText::new(format!("Waku {VERSION}")).font(bold(14.0)));
-            ui.label(RichText::new(tr("· from GitHub", "· จาก GitHub")).color(MUTED));
-            changed |= ui.add(egui::TextEdit::singleline(&mut self.settings.update_repo).hint_text("owner/repo").desired_width(200.0)).changed();
-        });
-        ui.horizontal(|ui| {
-            changed |= ui.checkbox(&mut self.settings.check_updates, tr("Look for a new version on start", "ตรวจหาเวอร์ชันใหม่ตอนเปิดแอป")).changed();
-            changed |= ui.checkbox(&mut self.settings.auto_update_sources, tr("Take new sources rules by themselves", "อัปเดตกฎดึงข้อมูลของแต่ละเว็บให้เอง")).changed();
-        });
-        if changed {
-            self.settings.save();
-        }
-        ui.add_space(8.0);
-        // the app
-        ui.horizontal(|ui| {
-            if self.upd.checking {
-                ui.add(egui::Spinner::new().size(16.0).color(ACCENT));
-                ui.label(RichText::new(tr("Checking…", "กำลังตรวจ…")).color(MUTED));
-            } else if widgets::ghost_button(ui, &format!("{}  {}", icon::ARROWS_CLOCKWISE, tr("Check now", "ตรวจตอนนี้"))).clicked() {
-                self.check_app_update(true);
-                self.check_sources_update(true);
-            }
+        let line = if self.upd.checking {
+            tr("Checking…", "กำลังตรวจสอบ…").to_string()
+        } else {
             match &self.upd.latest {
                 Some(r) if is_newer(r.version) => {
                     let tag = &r.tag;
-                    ui.label(RichText::new(crate::trf!("{tag} is available", "มีเวอร์ชัน {tag} แล้ว")).color(ACCENT_HI).strong());
+                    crate::trf!("{tag} is available", "มีเวอร์ชัน {tag} ให้อัปเดต")
                 }
-                Some(r) => {
-                    let tag = &r.tag;
-                    ui.label(RichText::new(crate::trf!("Up to date (newest: {tag})", "เป็นเวอร์ชันล่าสุดแล้ว (ล่าสุด: {tag})")).color(GOOD));
-                }
-                None if self.upd.checked => {}
-                None => {}
+                Some(_) => crate::trf!("Up to date ({VERSION})", "เป็นเวอร์ชันล่าสุดแล้ว ({VERSION})"),
+                None => crate::trf!("Version {VERSION}", "เวอร์ชัน {VERSION}"),
             }
-        });
+        };
+        if widgets::action(ui, icon::ARROWS_CLOCKWISE, tr("Check for updates", "ตรวจสอบอัปเดต"), &line, TEXT) && !self.upd.checking {
+            self.check_app_update(true);
+            self.check_sources_update(true);
+        }
+        let mut changed = widgets::toggle(ui, icon::POWER, tr("Check on startup", "ตรวจสอบเมื่อเปิดแอป"), "", &mut self.settings.check_updates);
+        changed |= widgets::toggle(ui, icon::BROADCAST, tr("Update sources automatically", "อัปเดตแหล่งที่มาอัตโนมัติ"), "", &mut self.settings.auto_update_sources);
+        if changed {
+            self.settings.save();
+        }
+        egui::Frame::new().inner_margin(egui::Margin::symmetric(16, 0)).show(ui, |ui| self.update_details(ui));
+    }
+
+    /// What there is to say or do about the update that was found.
+    fn update_details(&mut self, ui: &mut egui::Ui) {
+        use crate::i18n::tr;
+        use crate::theme::*;
+        use crate::widgets;
+        use egui::RichText;
         if let Some(e) = &self.upd.error {
             ui.label(RichText::new(e).color(BAD));
         }
@@ -533,13 +523,13 @@ impl WakuApp {
                 ui.ctx().request_repaint_after(Duration::from_millis(200));
             } else if let Some(exe) = self.upd.installed.clone() {
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new(tr("Installed — restart to use it", "ติดตั้งแล้ว — เปิดใหม่เพื่อใช้")).color(GOOD));
+                    ui.label(RichText::new(tr("Restart Waku to finish updating", "เปิด Waku ใหม่เพื่ออัปเดตให้เสร็จสมบูรณ์")).color(GOOD));
                     if widgets::play_button(ui, tr("Restart now", "เปิดใหม่ตอนนี้")).clicked() {
                         self.restart_into(&exe);
                     }
                 });
             } else if dev_build() {
-                ui.label(RichText::new(tr("This copy runs from the source folder (cargo build) — update it with git, or download the release:", "ตัวนี้รันจากโฟลเดอร์ซอร์ส (cargo build) — อัปเดตด้วย git หรือดาวน์โหลดจากหน้า Release:")).color(MUTED));
+                ui.label(RichText::new(tr("Development build. Download the release:", "รุ่นสำหรับนักพัฒนา ดาวน์โหลดตัวจริงได้ที่:")).color(MUTED));
                 ui.hyperlink(&r.page);
             } else if r.asset_url.is_some() {
                 let tag = &r.tag;
@@ -547,22 +537,15 @@ impl WakuApp {
                     self.start_install();
                 }
             } else {
-                ui.label(RichText::new(tr("This release has no Windows zip — see its page:", "Release นี้ไม่มีไฟล์ zip สำหรับ Windows — ดูที่หน้า:")).color(MUTED));
+                ui.label(RichText::new(tr("Not available for Windows yet:", "ยังไม่มีสำหรับ Windows:")).color(MUTED));
                 ui.hyperlink(&r.page);
             }
         }
-        // the sources' rules
-        ui.add_space(8.0);
-        let (rev, edited) = waku_core::profile::local_sources_state();
-        ui.horizontal(|ui| {
-            let state = if edited { tr("edited by you", "คุณแก้เอง") } else { tr("as published", "ตามที่เผยแพร่") };
-            ui.label(RichText::new(crate::trf!("Sources rules: revision {rev} ({state})", "กฎดึงข้อมูล: รุ่น {rev} ({state})")).color(MUTED));
-        });
         if let Some((text, r)) = self.upd.sources_pending.clone() {
             ui.horizontal(|ui| {
                 ui.label(RichText::new(crate::trf!("Revision {r} is available", "มีรุ่น {r} แล้ว")).color(ACCENT_HI));
                 if widgets::outline_button(ui, tr("Use it (keep a copy of mine)", "ใช้รุ่นใหม่ (สำรองไฟล์เดิมไว้)")).clicked() {
-                    self.apply_sources(&text, r, true);
+                    self.apply_sources(&text, true);
                 }
             });
         }

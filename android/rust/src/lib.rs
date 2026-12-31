@@ -7,6 +7,7 @@ use jni::sys::jstring;
 use jni::{JNIEnv, JavaVM};
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use waku_core::account::{self, Account};
 use waku_core::http::{Browser, Sniffed};
 use waku_core::meta::{self, MetaStore, anilist, aniskip};
 use waku_core::store::{Library, Settings};
@@ -130,7 +131,28 @@ fn library_json() -> Result<Value> {
         l.my_list.retain(|c| !m.is_adult(&c.source));
         l.history.retain(|h| !m.is_adult(&h.card.source));
     }
+    l.stamps.clear(); // only for merging
     Ok(json!(l))
+}
+
+/// Who is signed in (null: nobody), without the token.
+fn account_json() -> Value {
+    let Some(a) = Account::load() else { return Value::Null };
+    let sync = library().sync.clone();
+    json!({
+        "username": a.username, "name": a.name, "avatar": a.avatar, "created": a.created,
+        "picture": (a.avatar > 0).then(account::avatar_path),
+        "synced": if sync.user == a.username { sync.when } else { 0 },
+    })
+}
+
+/// The signed-in account; errors of the account are shown as they are, so they are in the user's language.
+fn with_account<T>(f: impl FnOnce(&Account) -> Result<T>) -> Result<T> {
+    let me = Account::load().ok_or_else(|| account::Problem("signed_out".into()).into());
+    me.and_then(|a| f(&a)).map_err(readable)
+}
+fn readable(e: anyhow::Error) -> anyhow::Error {
+    anyhow::anyhow!("{}", account::explain(&e).1)
 }
 
 fn dispatch(op: &str, a: &Value) -> Result<Value> {
@@ -342,6 +364,52 @@ fn dispatch(op: &str, a: &Value) -> Result<Value> {
             l.mark(&urls, seen);
             l.save();
             drop(l); // library_json locks it again
+            library_json()?
+        }
+        // My List status and groups; null removes
+        "note" => {
+            let mut l = library();
+            l.note(&str_of(a, "key"), a["value"].clone());
+            l.save();
+            Value::Null
+        }
+        "account" => account_json(),
+        "signUp" => {
+            Account::sign_up(&str_of(a, "username"), &str_of(a, "password")).map_err(readable)?;
+            account_json()
+        }
+        "signIn" => {
+            Account::sign_in(&str_of(a, "username"), &str_of(a, "password")).map_err(readable)?;
+            account_json()
+        }
+        "signOut" => {
+            if let Some(me) = Account::load() {
+                me.sign_out();
+            }
+            Value::Null
+        }
+        "rename" => {
+            with_account(|me| me.rename(&str_of(a, "name")))?;
+            account_json()
+        }
+        "setAvatar" => {
+            let image = waku_core::stream::b64_decode(&str_of(a, "image")).context("bad image")?;
+            with_account(|me| me.set_avatar(image))?;
+            account_json()
+        }
+        "changePassword" => {
+            with_account(|me| me.change_password(&str_of(a, "old"), &str_of(a, "new")))?;
+            Value::Null
+        }
+        "deleteAccount" => {
+            with_account(|me| me.delete(&str_of(a, "password")))?;
+            Value::Null
+        }
+        "sync" => {
+            let m = mgr()?;
+            let copy = library().clone(); // the library stays free while the network is slow
+            let done = account::sync(&copy, |s| m.is_private(s)).map_err(readable)?;
+            library().synced(done);
             library_json()?
         }
         "resume" => json!(library().resume_point(&str_of(a, "url"))),

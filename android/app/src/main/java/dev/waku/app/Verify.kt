@@ -44,8 +44,8 @@ object Verify {
 
     /** For the loading texts: why it takes long. */
     val note get() = when (state) {
-        State.DETECTED, State.WAITING_FOR_USER -> "$host กำลังตรวจสอบ Cloudflare…"
-        State.VERIFYING -> "ผ่านแล้ว กำลังโหลดจาก $host…"
+        State.DETECTED, State.WAITING_FOR_USER -> "กำลังยืนยันตัวตนกับ $host…"
+        State.VERIFYING -> "กำลังโหลดจาก $host…"
         else -> null
     }
 }
@@ -60,9 +60,9 @@ fun VerifyScreen() {
         Row(Modifier.fillMaxWidth().height(Verify.BAR.dp).padding(horizontal = 8.dp).padding(bottom = 6.dp).displayCutoutPadding(), verticalAlignment = Alignment.Bottom) {
             IconButton({ Verify.cancel() }) { Icon(Icons.Default.Close, "ยกเลิก") }
             Column(Modifier.weight(1f)) {
-                Text("ยืนยันว่าคุณไม่ใช่บอท", fontWeight = FontWeight.Bold, fontSize = 16.sp)
+                Text("ยืนยันตัวตน", fontWeight = FontWeight.Bold, fontSize = 16.sp)
                 Text(
-                    if (Verify.state == Verify.State.VERIFYING) Verify.note ?: "" else "${Verify.host} ใช้ Cloudflare กดช่องยืนยันด้านล่าง แล้วแอปจะไปต่อเอง",
+                    if (Verify.state == Verify.State.VERIFYING) Verify.note ?: "" else "${Verify.host} ต้องการยืนยันว่าคุณไม่ใช่บอท",
                     color = Muted, fontSize = 12.sp, maxLines = 2, overflow = TextOverflow.Ellipsis,
                 )
             }

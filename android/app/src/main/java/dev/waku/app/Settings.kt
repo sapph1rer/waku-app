@@ -14,7 +14,6 @@ import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.outlined.*
 import androidx.compose.foundation.background
 import androidx.compose.foundation.selection.toggleable
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.semantics.Role
@@ -100,24 +99,24 @@ fun SettingsScreen(nav: Nav) {
         }
         Column(Modifier.verticalScroll(rememberScrollState()).padding(start = 16.dp, end = 16.dp, bottom = 32.dp).animateContentSize()) {
             var background by remember { mutableStateOf(Background.on(context)) }
-            Group("การดู") {
-                Toggle(Icons.Outlined.FastForward, "ข้ามเพลงเปิดและเพลงปิด", "ข้ามให้เองเมื่อรู้ช่วงเวลา ปิดแล้วยังกดปุ่มข้ามได้", Prefs.autoSkip) { scope.launch { Prefs.set("auto_skip", it) } }
-                Toggle(Icons.Outlined.SkipNext, "เล่นตอนถัดไปต่อเลย", "เริ่มตอนใหม่ทันทีที่ตอนนี้จบ", Prefs.autoNext) { scope.launch { Prefs.set("autoplay_next", it) } }
-                Toggle(Icons.Outlined.Headphones, "เล่นเสียงต่อเมื่อออกจากแอป", "รวมถึงตอนล็อกจอ ควบคุมได้จากการแจ้งเตือนและหูฟัง", background) { background = it; Background.set(context, it) }
+            Group("การเล่น") {
+                Toggle(Icons.Outlined.FastForward, "ข้ามเพลงเปิดและเพลงปิดอัตโนมัติ", null, Prefs.autoSkip) { scope.launch { Prefs.set("auto_skip", it) } }
+                Toggle(Icons.Outlined.SkipNext, "เล่นตอนถัดไปอัตโนมัติ", null, Prefs.autoNext) { scope.launch { Prefs.set("autoplay_next", it) } }
+                Toggle(Icons.Outlined.Headphones, "เล่นเสียงในพื้นหลัง", "เมื่อสลับแอปหรือล็อกหน้าจอ", background) { background = it; Background.set(context, it) }
             }
 
             Group("ความเป็นส่วนตัว") {
-                Toggle(Icons.Outlined.VisibilityOff, "โหมดไม่บันทึกประวัติ", "ระหว่างเปิดอยู่จะไม่เก็บประวัติ จุดที่ดูค้าง และคำค้น ของเดิมไม่ถูกลบ", Incognito.on) { Incognito.set(context, it) }
+                Toggle(Icons.Outlined.VisibilityOff, "หยุดบันทึกประวัติ", "ไม่เก็บประวัติการดูและการค้นหา", Incognito.on) { Incognito.set(context, it) }
             }
 
             var notify by remember { mutableStateOf(NewEps.enabled(context)) }
-            Group("แจ้งเตือน") {
-                Toggle(Icons.Outlined.NotificationsActive, "ตอนใหม่ของเรื่องที่บันทึก", "เช็กให้ทุก 6 ชั่วโมงเมื่อมีอินเทอร์เน็ต", notify) { notify = it; NewEps.enable(context, it) }
+            Group("การแจ้งเตือน") {
+                Toggle(Icons.Outlined.NotificationsActive, "ตอนใหม่ของเรื่องในรายการ", null, notify) { notify = it; NewEps.enable(context, it) }
             }
 
-            Group("แหล่งวิดีโอ") {
-                Toggle(Icons.Outlined.Explicit, "แหล่ง 18+", "สำหรับผู้ใหญ่อายุ 18 ปีขึ้นไปเท่านั้น", Prefs.adult) { if (it) confirm = true else setAdult(false) }
-                Item(Icons.Outlined.PlayCircle, "ตรวจว่าแหล่งไหนเล่นได้", if (checking) "กำลังตรวจ… อย่าเพิ่งออกจากหน้านี้" else "ลองเปิดวิดีโอจริงจากทุกแหล่งโดยไม่แสดงภาพ ใช้เวลาหลายนาที", !checking) {
+            Group("แหล่งที่มา") {
+                Toggle(Icons.Outlined.Explicit, "เนื้อหา 18+", null, Prefs.adult) { if (it) confirm = true else setAdult(false) }
+                Item(Icons.Outlined.PlayCircle, "ทดสอบแหล่งที่มา", if (checking) "กำลังทดสอบ… โปรดเปิดหน้านี้ไว้" else "อาจใช้เวลาหลายนาที", !checking) {
                     scope.launch {
                         checking = true
                         results.clear()
@@ -126,7 +125,7 @@ fun SettingsScreen(nav: Nav) {
                         try {
                             for (s in Core.list("sources")) {
                                 val name = s.getString("name")
-                                results.add(name to "กำลังตรวจ…")
+                                results.add(name to "กำลังทดสอบ…")
                                 val r = runCatching { check(engine, s.getString("id")) }
                                     .getOrElse { if (it is CancellationException) throw it; "เล่นไม่ได้: ${it.message?.take(90)}" }
                                 Log.i("waku", "check ${s.getString("id")}: $r")
@@ -140,72 +139,73 @@ fun SettingsScreen(nav: Nav) {
                     }
                 }
                 results.forEach { (name, result) ->
-                    Row(Modifier.fillMaxWidth().padding(start = 72.dp, end = 16.dp, top = 4.dp, bottom = 8.dp)) {
+                    Row(Modifier.fillMaxWidth().padding(start = 56.dp, end = 16.dp, top = 4.dp, bottom = 8.dp)) {
                         Text(name, Modifier.width(110.dp), fontSize = 14.sp)
                         Text(result, color = if (result.startsWith("เล่นได้")) Color(0xFF6FD69A) else Muted, fontSize = 13.sp)
                     }
                 }
             }
 
-            Group("ข้อมูลในเครื่อง") {
-                Item(Icons.Outlined.CleaningServices, "ล้างแคช · ${size?.let { "%.1f MB".format(it / 1048576.0) } ?: "กำลังนับ…"}", "รูปและข้อมูลที่โหลดซ้ำได้ ประวัติและรายการของคุณไม่ถูกลบ") { clearAllCaches(context); cleared++ }
-                Item(Icons.Outlined.Cookie, "ล้างเซสชันเว็บ", "คุกกี้และผลตรวจ Cloudflare ซึ่งอยู่ในเครื่องนี้เท่านั้น ล้างแล้วอาจต้องยืนยันใหม่") {
+            Group("พื้นที่จัดเก็บ") {
+                Item(Icons.Outlined.CleaningServices, "ล้างแคช", size?.let { "%.1f MB".format(it / 1048576.0) } ?: "กำลังคำนวณ…") { clearAllCaches(context); cleared++ }
+                Item(Icons.Outlined.Cookie, "ล้างคุกกี้", null) {
                     CookieManager.getInstance().removeAllCookies(null)
-                    scope.launch { Core.ask("clearSessions"); Toast.makeText(context, "ล้างเซสชันแล้ว", Toast.LENGTH_SHORT).show() }
+                    scope.launch { Core.ask("clearSessions"); Toast.makeText(context, "ล้างคุกกี้แล้ว", Toast.LENGTH_SHORT).show() }
                 }
             }
 
             var status by remember { mutableStateOf<String?>(null) }
             var busy by remember { mutableStateOf(false) }
-            Group("เกี่ยวกับแอป") {
-                Item(Icons.Outlined.SystemUpdate, "ตรวจสอบอัปเดต", if (busy) "กำลังตรวจสอบ…" else status ?: "เวอร์ชันที่ใช้ ${Updates.current(context)}", !busy) {
+            Group("เกี่ยวกับ") {
+                Item(Icons.Outlined.SystemUpdate, "ตรวจสอบอัปเดต", if (busy) "กำลังตรวจสอบ…" else status ?: "เวอร์ชัน ${Updates.current(context)}", !busy) {
                     scope.launch {
                         busy = true
                         status = runCatching { Updates.run(context) }
-                            .map { if (it == null) "${Updates.current(context)} เป็นเวอร์ชันล่าสุดแล้ว" else "มีเวอร์ชันใหม่ ${it.version}" }
+                            .map { if (it == null) "เป็นเวอร์ชันล่าสุดแล้ว (${Updates.current(context)})" else "มีเวอร์ชัน ${it.version} ให้อัปเดต" }
                             .getOrElse { if (it is CancellationException) throw it; "ตรวจสอบไม่ได้: ${friendly(it.message ?: "")}" }
                         busy = false
                     }
                 }
-                Item(Icons.Outlined.BugReport, "รายงานปัญหา", "สร้างข้อความพร้อมรุ่นแอปและรุ่นเครื่อง แล้วเลือกเองว่าจะส่งไปที่ไหน") { Report.send(context) }
+                Item(Icons.Outlined.BugReport, "รายงานปัญหา", null) { Report.send(context) }
             }
         }
     }
 
     if (confirm) AlertDialog(
         onDismissRequest = { confirm = false },
-        title = { Text("คุณอายุ 18 ปีขึ้นไปหรือไม่?") },
-        text = { Text("แหล่ง 18+ มีเนื้อหาทางเพศ และจะแสดงรวมในหน้า Home และการค้นหา") },
-        confirmButton = { TextButton({ confirm = false; setAdult(true) }) { Text("ฉันอายุ 18 ปีขึ้นไป") } },
+        title = { Text("ยืนยันอายุ") },
+        text = { Text("เนื้อหาในหมวดนี้มีภาพทางเพศ เหมาะสำหรับผู้ที่มีอายุ 18 ปีขึ้นไปเท่านั้น\n\nรายการและประวัติของเนื้อหา 18+ จะไม่ถูกซิงก์ไปยังบัญชี") },
+        confirmButton = { TextButton({ confirm = false; setAdult(true) }) { Text("อายุ 18 ปีขึ้นไป") } },
         dismissButton = { TextButton({ confirm = false }) { Text("ยกเลิก") } },
     )
 }
 
 /** Settings that belong together, on one card. */
 @Composable
-private fun Group(title: String, content: @Composable ColumnScope.() -> Unit) {
-    Text(title, color = Accent, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(start = 8.dp, top = 20.dp, bottom = 8.dp))
+fun Group(title: String?, content: @Composable ColumnScope.() -> Unit) {
+    if (title == null) Spacer(Modifier.height(16.dp))
+    else Text(title, color = Muted, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.fillMaxWidth().padding(start = 8.dp, top = 24.dp, bottom = 8.dp))
     Column(Modifier.fillMaxWidth().clip(MaterialTheme.shapes.large).background(MaterialTheme.colorScheme.surfaceContainer), content = content)
 }
 
 @Composable
-private fun Label(icon: ImageVector, title: String, detail: String, modifier: Modifier) {
+private fun Label(icon: ImageVector, title: String, detail: String?, modifier: Modifier, color: Color = Color.Unspecified) {
     Row(modifier, verticalAlignment = Alignment.CenterVertically) {
-        Box(Modifier.size(40.dp).clip(CircleShape).background(MaterialTheme.colorScheme.surfaceContainerHighest), contentAlignment = Alignment.Center) { Icon(icon, null, Modifier.size(22.dp), Accent) }
+        Icon(icon, null, Modifier.size(24.dp), if (color == Color.Unspecified) Muted else color)
         Column(Modifier.padding(start = 16.dp)) {
-            Text(title, fontSize = 16.sp)
-            Text(detail, color = Muted, fontSize = 13.sp, lineHeight = 19.sp)
+            Text(title, fontSize = 16.sp, color = color)
+            if (detail != null) Text(detail, color = Muted, fontSize = 13.sp, lineHeight = 19.sp)
         }
     }
 }
 
 @Composable
-private fun Item(icon: ImageVector, title: String, detail: String, enabled: Boolean = true, onClick: () -> Unit) =
-    Label(icon, title, detail, Modifier.fillMaxWidth().clickable(enabled, onClick = onClick).padding(16.dp, 12.dp))
+fun Item(icon: ImageVector, title: String, detail: String?, enabled: Boolean = true, color: Color = Color.Unspecified, onClick: () -> Unit) =
+    Label(icon, title, detail, Modifier.fillMaxWidth().clickable(enabled, onClick = onClick).heightIn(min = 56.dp).padding(16.dp, 10.dp), color)
 
 @Composable
-private fun Toggle(icon: ImageVector, title: String, detail: String, on: Boolean, set: (Boolean) -> Unit) {
-    Row(Modifier.fillMaxWidth().toggleable(on, role = Role.Switch, onValueChange = set).padding(16.dp, 12.dp), verticalAlignment = Alignment.CenterVertically) {
+private fun Toggle(icon: ImageVector, title: String, detail: String?, on: Boolean, set: (Boolean) -> Unit) {
+    Row(Modifier.fillMaxWidth().toggleable(on, role = Role.Switch, onValueChange = set).heightIn(min = 56.dp).padding(16.dp, 6.dp), verticalAlignment = Alignment.CenterVertically) {
         Label(icon, title, detail, Modifier.weight(1f).padding(end = 12.dp))
         Switch(on, null, thumbContent = if (on) ({ Icon(Icons.Default.Check, null, Modifier.size(16.dp)) }) else null)
     }

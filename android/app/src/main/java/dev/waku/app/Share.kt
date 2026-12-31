@@ -17,7 +17,7 @@ object Report {
     fun send(context: Context, facts: List<Pair<String, String?>> = emptyList(), cause: String = "", player: String = "") {
         val text = buildString {
             appendLine("รายงานปัญหา Waku")
-            appendLine("อาการที่เจอ: ")
+            appendLine("รายละเอียดปัญหา: ")
             appendLine()
             facts.forEach { (k, v) -> if (!v.isNullOrBlank()) appendLine("$k: $v") }
             if (cause.isNotBlank()) appendLine("สาเหตุ: ${cause.lines().filter { it.isNotBlank() }.joinToString("; ").replace(link, "$1").take(300)}")
@@ -44,7 +44,7 @@ object Share {
     fun send(context: Context, source: String, url: String, title: String) {
         val link = Uri.Builder().scheme("waku").authority("anime")
             .appendQueryParameter("s", source).appendQueryParameter("u", url).appendQueryParameter("t", title).build()
-        val text = "$title\nเปิดใน Waku: $link\n(ถ้ากดลิงก์ไม่ได้ ให้คัดลอกข้อความนี้ไปวางในช่องค้นหาของ Waku)"
+        val text = "$title\n$link\n\nหากลิงก์เปิดไม่ได้ ให้วางข้อความนี้ในช่องค้นหาของ Waku"
         context.startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, text), "แชร์"))
     }
 

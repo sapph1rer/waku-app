@@ -7,6 +7,8 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import androidx.compose.animation.AnimatedVisibilityScope
 import androidx.compose.animation.SharedTransitionScope
 import androidx.compose.animation.core.Animatable
@@ -158,13 +160,11 @@ fun Pill(text: String, modifier: Modifier = Modifier, color: Color = MaterialThe
 
 /** An empty or failed screen: what it is, why, and what to do. */
 @Composable
-fun Empty(icon: ImageVector, title: String, text: String, action: String? = null, onAction: () -> Unit = {}) {
+fun Empty(icon: ImageVector, title: String, text: String? = null, action: String? = null, onAction: () -> Unit = {}) {
     Column(Modifier.fillMaxWidth().padding(32.dp).appear(0), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        Box(Modifier.size(88.dp).clip(RoundedCornerShape(28.dp)).background(MaterialTheme.colorScheme.primaryContainer), contentAlignment = Alignment.Center) {
-            Icon(icon, null, Modifier.size(40.dp), MaterialTheme.colorScheme.onPrimaryContainer)
-        }
+        Icon(icon, null, Modifier.size(48.dp), Muted)
         Text(title, fontSize = 18.sp, fontWeight = FontWeight.SemiBold, textAlign = TextAlign.Center)
-        Text(text, color = Muted, fontSize = 14.sp, lineHeight = 21.sp, textAlign = TextAlign.Center, maxLines = 6, overflow = TextOverflow.Ellipsis)
+        if (text != null) Text(text, color = Muted, fontSize = 14.sp, lineHeight = 21.sp, textAlign = TextAlign.Center, maxLines = 6, overflow = TextOverflow.Ellipsis)
         if (action != null) FilledTonalButton(onAction) { Text(action) }
     }
 }
@@ -193,40 +193,56 @@ object TrackPref {
     fun set(c: Context, dub: Boolean) = prefs(c).edit().putBoolean("dub", dub).apply()
 }
 
-/** Where a My List show stands; until one is picked it follows History. */
-object ListStatus {
-    val all = listOf("watching" to "กำลังดู", "plan" to "อยากดู", "done" to "ดูจบ", "hold" to "พักไว้")
-    private var changes by mutableIntStateOf(0) // recomposes whoever read a status
-    private fun prefs(c: Context) = c.getSharedPreferences("waku", Context.MODE_PRIVATE)
-    fun get(c: Context, url: String): String {
-        changes
-        return prefs(c).getString("status_$url", null) ?: if (Lib.history.any { it.getJSONObject("card").getString("url") == url }) "watching" else "plan"
+/** Small values kept with the library, so that they follow the account: a My List show's status, the user's groups. */
+object Notes {
+    private val scope = CoroutineScope(Dispatchers.Main)
+    private val turn = Mutex() // written in the order they were set
+
+    fun get(key: String): Any? = Lib.notes.optJSONObject(key)?.opt("value")?.takeIf { it != JSONObject.NULL }
+    fun keys(prefix: String): List<String> = Lib.notes.keys().asSequence().filter { it.startsWith(prefix) && get(it) != null }.toList()
+
+    /** Shown at once, saved right after; null removes. */
+    fun set(key: String, value: Any?) {
+        val all = JSONObject().apply { Lib.notes.keys().forEach { put(it, Lib.notes.get(it)) } }
+        Lib.notes = all.put(key, JSONObject().put("value", value ?: JSONObject.NULL))
+        scope.launch { turn.withLock { runCatching { Core.ask("note", "key" to key, "value" to value) } } }
     }
-    fun set(c: Context, url: String, status: String) {
-        prefs(c).edit().putString("status_$url", status).apply()
-        changes++
+
+    /** Up to v0.6.0 these were in the app's preferences. */
+    fun adopt(c: Context) {
+        val prefs = c.getSharedPreferences("waku", Context.MODE_PRIVATE)
+        val old = prefs.all.filterKeys { it.startsWith("status_") || it == "groups" }.ifEmpty { return }
+        old.forEach { (k, v) ->
+            if (k != "groups") set("status:" + k.removePrefix("status_"), v)
+            else JSONObject(v as String).let { o -> o.keys().asSequence().forEachIndexed { i, name -> set("group:$name", JSONObject().put("urls", o.getJSONArray(name)).put("made", i)) } }
+        }
+        scope.launch { turn.withLock { prefs.edit().apply { old.keys.forEach(::remove) }.apply() } } // after the last one is saved
     }
 }
 
-/** The user's own groups of My List shows, in the order they were made: {"name": [urls]}. A show can be in several. */
-object Groups {
-    private var changes by mutableIntStateOf(0) // recomposes whoever read a group
-    private fun prefs(c: Context) = c.getSharedPreferences("waku", Context.MODE_PRIVATE)
-    private fun all(c: Context) = JSONObject(prefs(c).getString("groups", null) ?: "{}")
-    private fun save(c: Context, o: JSONObject) { prefs(c).edit().putString("groups", o.toString()).apply(); changes++ }
+/** Where a My List show stands; until one is picked it follows History. */
+object ListStatus {
+    val all = listOf("watching" to "กำลังดู", "plan" to "อยากดู", "done" to "ดูจบ", "hold" to "พักไว้")
+    fun get(url: String): String =
+        Notes.get("status:$url") as? String ?: if (Lib.history.any { it.getJSONObject("card").getString("url") == url }) "watching" else "plan"
+    fun set(url: String, status: String) = Notes.set("status:$url", status)
+}
 
-    fun names(c: Context): List<String> { changes; return all(c).keys().asSequence().toList() }
-    fun urls(c: Context, name: String): Set<String> { changes; return all(c).optJSONArray(name).strings().toSet() }
-    fun create(c: Context, name: String) { val o = all(c); if (!o.has(name)) save(c, o.put(name, JSONArray())) }
-    fun delete(c: Context, name: String) { val o = all(c); o.remove(name); save(c, o) }
-    fun put(c: Context, name: String, url: String, inside: Boolean) {
-        val urls = urls(c, name)
-        save(c, all(c).put(name, JSONArray(if (inside) urls + url else urls - url)))
-    }
-    /** Built again so that it keeps its place. */
-    fun rename(c: Context, from: String, to: String) {
-        val o = all(c)
-        save(c, JSONObject().apply { o.keys().forEach { put(if (it == from) to else it, o.getJSONArray(it)) } })
+/** The user's own groups of My List shows, in the order they were made. A show can be in several. */
+object Groups {
+    private fun of(name: String) = Notes.get("group:$name") as? JSONObject
+    private fun save(name: String, urls: Collection<String>, made: Long) = Notes.set("group:$name", JSONObject().put("urls", JSONArray(urls)).put("made", made))
+
+    fun names(): List<String> = Notes.keys("group:").map { it.removePrefix("group:") }.sortedWith(compareBy({ of(it)?.optLong("made") }, { it }))
+    fun urls(name: String): Set<String> = of(name)?.optJSONArray("urls").strings().toSet()
+    fun create(name: String) { if (of(name) == null) save(name, emptyList(), System.currentTimeMillis()) }
+    fun delete(name: String) = Notes.set("group:$name", null)
+    fun put(name: String, url: String, inside: Boolean) = save(name, if (inside) urls(name) + url else urls(name) - url, of(name)?.optLong("made") ?: 0)
+    /** Keeps its place. */
+    fun rename(from: String, to: String) {
+        if (from == to) return
+        save(to, urls(from), of(from)?.optLong("made") ?: 0)
+        delete(from)
     }
 }
 
@@ -234,16 +250,16 @@ object Groups {
 fun friendly(raw: String): String {
     val t = raw.lowercase()
     return when {
-        "no server could be resolved" in t -> "เซิร์ฟเวอร์ของตอนนี้ใช้ไม่ได้ทั้งหมด วิดีโออาจถูกลบไปแล้ว"
-        "is 18+ and" in t -> "เรื่องนี้เป็นเนื้อหา 18+ จึงไม่แสดงจากแหล่งนี้"
-        "cf-cancelled" in t -> "ยังไม่ได้ยืนยัน Cloudflare ของเว็บนี้ กดลองใหม่เพื่อยืนยัน หรือเลือกแหล่งอื่น"
-        "cf-timeout" in t || "cf-background" in t -> "การตรวจสอบ Cloudflare ยังไม่ผ่าน กดลองใหม่ หรือเลือกแหล่งอื่น"
-        "unable to resolve" in t || "no address" in t || "dns" in t || "err_internet_disconnected" in t || "err_name_not_resolved" in t || "network is unreachable" in t -> "ไม่มีอินเทอร์เน็ต ตรวจสอบการเชื่อมต่อแล้วลองใหม่"
-        "timed out" in t || "timeout" in t || "error sending request" in t -> "เว็บตอบช้าหรือเชื่อมต่อไม่ได้ ลองใหม่อีกครั้ง หรือลองแหล่งอื่น"
-        "404" in t -> "ไม่พบหน้านี้ เว็บอาจลบหรือย้ายไปแล้ว ลองแหล่งอื่น"
-        "403" in t || "cloudflare" in t || "challenge" in t -> "เว็บกันการเข้าถึงอยู่ ลองใหม่ภายหลัง หรือลองแหล่งอื่น"
-        "429" in t || "too many" in t -> "ขอข้อมูลถี่เกินไป รอสักครู่แล้วลองใหม่"
-        "50" in t && ("status" in t || "http" in t) -> "เว็บมีปัญหาชั่วคราว ลองใหม่ภายหลัง"
+        "no server could be resolved" in t -> "วิดีโอของตอนนี้ไม่พร้อมใช้งาน"
+        "is 18+ and" in t -> "ไม่สามารถแสดงเนื้อหา 18+ จากแหล่งนี้ได้"
+        "cf-cancelled" in t -> "ต้องยืนยันตัวตนกับเว็บไซต์นี้ก่อน กดลองใหม่เพื่อดำเนินการต่อ"
+        "cf-timeout" in t || "cf-background" in t -> "ยืนยันตัวตนไม่สำเร็จ โปรดลองอีกครั้งหรือเลือกแหล่งอื่น"
+        "unable to resolve" in t || "no address" in t || "dns" in t || "err_internet_disconnected" in t || "err_name_not_resolved" in t || "network is unreachable" in t -> "ไม่มีการเชื่อมต่ออินเทอร์เน็ต"
+        "timed out" in t || "timeout" in t || "error sending request" in t -> "เว็บไซต์ไม่ตอบสนอง โปรดลองอีกครั้งหรือเลือกแหล่งอื่น"
+        "404" in t -> "ไม่พบหน้านี้ โปรดเลือกแหล่งอื่น"
+        "403" in t || "cloudflare" in t || "challenge" in t -> "เว็บไซต์ปฏิเสธการเข้าถึง โปรดเลือกแหล่งอื่น"
+        "429" in t || "too many" in t -> "มีการใช้งานมากเกินไป โปรดลองอีกครั้งในอีกสักครู่"
+        "50" in t && ("status" in t || "http" in t) -> "เว็บไซต์ขัดข้องชั่วคราว โปรดลองอีกครั้งภายหลัง"
         else -> raw
     }
 }

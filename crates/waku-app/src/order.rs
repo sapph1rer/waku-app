@@ -125,8 +125,8 @@ impl WakuApp {
                 ui,
                 icon::TREE_STRUCTURE,
                 tr(
-                    "The watch order needs this show matched to AniList first (Details › Identify).",
-                    "ต้องจับคู่เรื่องนี้กับ AniList ก่อน (แท็บรายละเอียด › ระบุเรื่อง)",
+                    "Match this show with AniList to see its watch order.",
+                    "จับคู่เรื่องนี้กับ AniList เพื่อดูลำดับการรับชม",
                 ),
             );
             return;
@@ -142,14 +142,14 @@ impl WakuApp {
                 return;
             }
             _ => {
-                widgets::loading(ui, tr("Following the seasons, movies and OVAs…", "กำลังไล่ดูซีซั่น มูฟวี่ และ OVA…"));
+                widgets::loading(ui, tr("Loading watch order…", "กำลังโหลดลำดับการรับชม…"));
                 return;
             }
         };
         let n_main = items.iter().filter(|x| x.main).count();
         ui.horizontal(|ui| {
             let total = items.len();
-            ui.label(RichText::new(crate::trf!("{total} in this franchise · {n_main} in the main story", "ทั้งหมด {total} ภาค · เนื้อเรื่องหลัก {n_main}")).color(MUTED));
+            ui.label(RichText::new(crate::trf!("{total} titles · {n_main} main story", "{total} ภาค · เนื้อเรื่องหลัก {n_main}")).color(MUTED));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if widgets::chip(ui, tr("Main story only", "เฉพาะเนื้อเรื่องหลัก"), self.order_main_only, None).clicked() {
                     self.order_main_only = !self.order_main_only;

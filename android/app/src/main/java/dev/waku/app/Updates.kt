@@ -84,8 +84,8 @@ object Updates {
         val open = PendingIntent.getActivity(c, ID, Intent(Intent.ACTION_VIEW, Uri.parse(release.url)), PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
         nm.notify(
             ID,
-            NotificationCompat.Builder(c, "updates").setSmallIcon(android.R.drawable.stat_sys_download_done).setContentTitle("Waku ${release.version} มาแล้ว")
-                .setContentText("แตะเพื่อดาวน์โหลด (คุณใช้ ${current(c)})").setContentIntent(open).setAutoCancel(true).setOnlyAlertOnce(true).build(),
+            NotificationCompat.Builder(c, "updates").setSmallIcon(android.R.drawable.stat_sys_download_done).setContentTitle("Waku ${release.version} พร้อมให้อัปเดต")
+                .setContentText("แตะเพื่อดาวน์โหลด").setContentIntent(open).setAutoCancel(true).setOnlyAlertOnce(true).build(),
         )
     }
     private const val ID = 1
@@ -109,10 +109,10 @@ fun UpdateDialog() {
     val context = LocalContext.current
     AlertDialog(
         onDismissRequest = { Updates.dismissed = true },
-        title = { Text("มีเวอร์ชันใหม่ ${release.version}") },
+        title = { Text("อัปเดต Waku") },
         text = {
             Column {
-                Text("คุณใช้เวอร์ชัน ${Updates.current(context)}")
+                Text("เวอร์ชัน ${Updates.current(context)} → ${release.version}")
                 // release notes are Markdown: marks are dropped rather than drawn
                 val notes = release.notes.lines().joinToString("\n") { it.trimStart('#', ' ').replace("**", "").replace("`", "") }.trim()
                 if (notes.isNotEmpty()) Text(notes, Modifier.padding(top = 12.dp).heightIn(max = 240.dp).verticalScroll(rememberScrollState()), color = Muted, fontSize = 13.sp)
@@ -124,6 +124,6 @@ fun UpdateDialog() {
                 Updates.dismissed = true
             }) { Text("ดาวน์โหลด") }
         },
-        dismissButton = { TextButton({ Updates.dismissed = true }) { Text("ไว้ทีหลัง") } },
+        dismissButton = { TextButton({ Updates.dismissed = true }) { Text("ภายหลัง") } },
     )
 }

@@ -1,5 +1,5 @@
 //! Dark, low-key theme in the spirit of Crunchyroll: near-black background,
-//! charcoal surfaces, one orange accent. Fonts: Thai + CJK fallbacks + Phosphor icons.
+//! charcoal surfaces, one orange accent. Fonts: Mitr + CJK fallbacks + Phosphor icons.
 
 use egui::{
     Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Stroke, TextStyle,
@@ -160,26 +160,6 @@ fn setup_fonts(ctx: &egui::Context) {
     let w = |x: &str| win(x);
 
     let (b_reg, b_bold) = bundled();
-    let sys_reg = read_first(&[
-        &w("LeelawUI.ttf"),
-        &w("leelawad.ttf"),
-        &w("tahoma.ttf"),
-        "/usr/share/fonts/truetype/noto/NotoSansThai-Regular.ttf",
-        "/usr/share/fonts/noto/NotoSansThai-Regular.ttf",
-        "/usr/share/fonts/opentype/noto/NotoSansThai-Regular.otf",
-        "/usr/share/fonts/opentype/tlwg/Loma.otf",
-        "/System/Library/Fonts/Supplemental/Thonburi.ttc",
-    ])
-    .map(|x| x.1);
-    let sys_bold = read_first(&[
-        &w("LeelaUIb.ttf"),
-        &w("leelawdb.ttf"),
-        &w("tahomabd.ttf"),
-        "/usr/share/fonts/truetype/noto/NotoSansThai-Bold.ttf",
-        "/usr/share/fonts/noto/NotoSansThai-Bold.ttf",
-        "/usr/share/fonts/opentype/tlwg/Loma-Bold.otf",
-    ])
-    .map(|x| x.1);
     let cjk = read_first(&[
         &w("YuGothM.ttc"),
         &w("meiryo.ttc"),
@@ -189,15 +169,12 @@ fn setup_fonts(ctx: &egui::Context) {
     ])
     .map(|x| x.1);
 
-    let body = b_reg.or(sys_reg);
-    let heavy = b_bold.or(sys_bold);
+    // Mitr, the same files as the Android app
+    let body = b_reg.map_or(FontData::from_static(include_bytes!("../../../android/app/src/main/res/font/mitr_light.ttf")), FontData::from_owned);
+    let heavy = b_bold.map_or(FontData::from_static(include_bytes!("../../../android/app/src/main/res/font/mitr_medium.ttf")), FontData::from_owned);
 
-    let prop = f.families.entry(FontFamily::Proportional).or_default();
-    if let Some(b) = body {
-        f.font_data
-            .insert("body".into(), FontData::from_owned(b).into());
-        prop.insert(0, "body".into()); // Thai-capable body font first
-    }
+    f.font_data.insert("body".into(), body.into());
+    f.families.entry(FontFamily::Proportional).or_default().insert(0, "body".into());
     if let Some(c) = cjk {
         f.font_data
             .insert("cjk".into(), FontData::from_owned(c).into());
@@ -208,12 +185,8 @@ fn setup_fonts(ctx: &egui::Context) {
     }
 
     // bold family: bold face first, then the whole proportional stack as fallback
-    let mut bold_stack: Vec<String> = Vec::new();
-    if let Some(b) = heavy {
-        f.font_data
-            .insert("heavy".into(), FontData::from_owned(b).into());
-        bold_stack.push("heavy".into());
-    }
+    f.font_data.insert("heavy".into(), heavy.into());
+    let mut bold_stack: Vec<String> = vec!["heavy".into()];
     bold_stack.extend(
         f.families
             .get(&FontFamily::Proportional)

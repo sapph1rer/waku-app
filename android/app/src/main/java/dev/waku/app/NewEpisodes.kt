@@ -68,7 +68,7 @@ object NewEps {
         nm.notify(
             card.getString("url").hashCode(),
             NotificationCompat.Builder(c, "new_eps").setSmallIcon(android.R.drawable.stat_notify_more).setContentTitle(card.getString("title"))
-                .setContentText("มีตอนที่ $ep แล้ว").setContentIntent(open).setAutoCancel(true).build(),
+                .setContentText("ตอนที่ $ep มาแล้ว").setContentIntent(open).setAutoCancel(true).build(),
         )
     }
 

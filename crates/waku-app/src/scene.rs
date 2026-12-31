@@ -32,7 +32,7 @@ pub fn mmss(s: f64) -> String {
 /// PNG bytes of the image on the clipboard.
 fn clipboard_png() -> Result<Vec<u8>, String> {
     let mut cb = arboard::Clipboard::new().map_err(|e| e.to_string())?;
-    let img = cb.get_image().map_err(|_| tr("There is no picture on the clipboard", "ไม่มีรูปในคลิปบอร์ด").to_string())?;
+    let img = cb.get_image().map_err(|_| tr("No image on the clipboard", "ไม่มีรูปภาพในคลิปบอร์ด").to_string())?;
     let mut out = Vec::new();
     image::codecs::png::PngEncoder::new(&mut out)
         .write_image(&img.bytes, img.width as u32, img.height as u32, image::ExtendedColorType::Rgba8)
@@ -46,7 +46,7 @@ impl WakuApp {
     /// Look a picture up (bytes of a jpg / png / webp / gif).
     pub fn scene_search(&mut self, bytes: Vec<u8>) {
         if bytes.len() > 25 << 20 {
-            self.scene.error = Some(tr("The picture is too big (25 MB at most)", "รูปใหญ่เกินไป (ไม่เกิน 25 MB)").into());
+            self.scene.error = Some(tr("Images can be up to 25 MB", "รูปภาพต้องมีขนาดไม่เกิน 25 MB").into());
             return;
         }
         self.scene.preview = image::load_from_memory(&bytes).ok().map(|i| {
@@ -78,8 +78,8 @@ impl WakuApp {
         self.scene.open = true;
         match bytes {
             Some(b) if image::guess_format(&b).is_ok() => self.scene_search(b),
-            Some(_) => self.scene.error = Some(tr("That file is not a picture (jpg, png, webp, gif)", "ไฟล์นี้ไม่ใช่รูปภาพ (jpg, png, webp, gif)").into()),
-            None => self.scene.error = Some(tr("Could not read the dropped file", "อ่านไฟล์ที่ลากมาไม่ได้").into()),
+            Some(_) => self.scene.error = Some(tr("Use a JPG, PNG, WebP or GIF image", "รองรับเฉพาะไฟล์ JPG, PNG, WebP และ GIF").into()),
+            None => self.scene.error = Some(tr("Could not open the file", "ไม่สามารถเปิดไฟล์ได้").into()),
         }
     }
 
@@ -156,7 +156,7 @@ impl WakuApp {
                 let w = (ctx.content_rect().width() - 120.0).clamp(420.0, 760.0);
                 ui.set_width(w);
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new(format!("{}  {}", icon::IMAGE_SQUARE, tr("Search by picture", "ค้นหาด้วยภาพ"))).font(bold(19.0)));
+                    ui.label(RichText::new(format!("{}  {}", icon::IMAGE_SQUARE, tr("Search by image", "ค้นหาด้วยรูป"))).font(bold(19.0)));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if widgets::ghost_button(ui, icon::X).clicked() {
                             close = true;
@@ -165,8 +165,8 @@ impl WakuApp {
                 });
                 ui.label(
                     RichText::new(tr(
-                        "Finds which anime, episode and moment a screenshot comes from (trace.moe).",
-                        "บอกได้ว่าภาพหน้าจอมาจากอนิเมะเรื่องไหน ตอนไหน นาทีไหน (trace.moe)",
+                        "Find an anime from a screenshot. Images are sent to trace.moe.",
+                        "ค้นหาอนิเมะจากภาพหน้าจอ รูปภาพจะถูกส่งไปที่ trace.moe",
                     ))
                     .size(12.5)
                     .color(MUTED),
@@ -185,17 +185,17 @@ impl WakuApp {
                     p.extend(egui::Shape::dashed_line(&pts, Stroke::new(1.5, col), 8.0, 6.0));
                     let c = zone.center();
                     p.text(c - vec2(0.0, 52.0), egui::Align2::CENTER_CENTER, icon::CLOUD_ARROW_UP, egui::FontId::proportional(46.0), widgets::lerp_color(MUTED, ACCENT_HI, hv));
-                    let big = if hovering { tr("Drop it here", "ปล่อยรูปที่นี่ได้เลย") } else { tr("Drag a picture here", "ลากรูปมาวางที่นี่") };
+                    let big = if hovering { tr("Drop to search", "ปล่อยเพื่อค้นหา") } else { tr("Drag an image here", "ลากรูปภาพมาวางที่นี่") };
                     p.text(c + vec2(0.0, 4.0), egui::Align2::CENTER_CENTER, big, bold(18.0), TEXT);
                     p.text(
                         c + vec2(0.0, 32.0),
                         egui::Align2::CENTER_CENTER,
-                        tr("or press Ctrl+V to paste a copied picture", "หรือกด Ctrl+V เพื่อวางรูปที่คัดลอกไว้"),
+                        tr("or paste with Ctrl+V", "หรือวางด้วย Ctrl+V"),
                         egui::FontId::proportional(13.5),
                         MUTED,
                     );
                     if cfg!(windows) {
-                        p.text(c + vec2(0.0, 62.0), egui::Align2::CENTER_CENTER, format!("{}  {}", icon::FOLDER_OPEN, tr("click to choose a file", "คลิกเพื่อเลือกไฟล์")), egui::FontId::proportional(13.0), widgets::lerp_color(DIM, ACCENT_HI, hv));
+                        p.text(c + vec2(0.0, 62.0), egui::Align2::CENTER_CENTER, format!("{}  {}", icon::FOLDER_OPEN, tr("Choose a file", "เลือกไฟล์")), egui::FontId::proportional(13.0), widgets::lerp_color(DIM, ACCENT_HI, hv));
                         if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                             self.scene_pick_file();
                         }
@@ -206,7 +206,7 @@ impl WakuApp {
                         let r = ui.add(
                             egui::TextEdit::singleline(&mut self.scene.url)
                                 .id(link_id)
-                                .hint_text(tr("…or paste a link to a picture", "…หรือวางลิงก์รูป"))
+                                .hint_text(tr("Image link", "ลิงก์รูปภาพ"))
                                 .desired_width(w - 120.0),
                         );
                         let go = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
@@ -222,7 +222,7 @@ impl WakuApp {
                 }
                 if self.scene.busy && self.scene.preview.is_none() {
                     ui.add_space(8.0);
-                    widgets::loading(ui, tr("Fetching the picture…", "กำลังโหลดรูป…"));
+                    widgets::loading(ui, tr("Loading image…", "กำลังโหลดรูปภาพ…"));
                 }
                 if let Some(t) = self.scene.preview.clone() {
                     ui.horizontal_top(|ui| {
@@ -240,7 +240,7 @@ impl WakuApp {
                             if self.scene.busy {
                                 widgets::loading(ui, tr("Looking it up…", "กำลังค้นหา…"));
                             } else if self.scene.hits.is_empty() && self.scene.error.is_none() {
-                                ui.label(RichText::new(tr("No sure match. Try a frame without subtitles or menus.", "ไม่พบที่ตรงพอ ลองภาพที่ไม่มีซับหรือเมนูทับ")).color(MUTED));
+                                ui.label(RichText::new(tr("No match found. Try an image without subtitles.", "ไม่พบฉากที่ตรงกัน ลองใช้ภาพที่ไม่มีคำบรรยาย")).color(MUTED));
                             }
                             if let Some(i) = self.scene_hits(ui) {
                                 let h = self.scene.hits[i].clone();

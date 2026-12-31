@@ -333,6 +333,17 @@ pub struct EpClick {
     pub play: bool,
     pub servers: bool,
     pub download: bool,
+    pub mark: Option<Mark>,
+}
+
+/// Watched or not, set by hand.
+pub enum Mark {
+    /// this episode and all before it were watched
+    UpTo,
+    /// turns this one around
+    One,
+    /// nothing of the show was watched
+    Clear,
 }
 
 /// Episode row like the reference: thumbnail with a play button, title, meta, description.
@@ -414,7 +425,7 @@ pub fn episode_card(
     let b = ui
         .interact(br, ui.id().with(("srv", id)), Sense::click())
         .on_hover_cursor(CursorIcon::PointingHand)
-        .on_hover_text(if c.local { crate::i18n::tr("Delete from this PC", "ลบออกจากเครื่อง") } else { crate::i18n::tr("Choose server", "เลือกเซิร์ฟเวอร์เอง") });
+        .on_hover_text(if c.local { crate::i18n::tr("Delete from this PC", "ลบออกจากเครื่อง") } else { crate::i18n::tr("More", "เพิ่มเติม") });
     if b.hovered() {
         ui.painter()
             .rect_filled(br, CornerRadius::same(6), PANEL_HI);
@@ -426,13 +437,41 @@ pub fn episode_card(
         regular(if c.local { 18.0 } else { 20.0 }),
         if b.hovered() && c.local { BAD } else if b.hovered() { TEXT } else { MUTED },
     );
-    let srv = b.clicked();
+    let mut srv = c.local && b.clicked();
+    let mut mark = None;
+    if !c.local {
+        let tr = crate::i18n::tr;
+        let mut menu = |ui: &mut Ui| {
+            ui.set_min_width(220.0);
+            let item = |ui: &mut Ui, glyph: &str, text: &str| {
+                let hit = ui.button(format!("{glyph}  {text}")).clicked();
+                if hit {
+                    ui.close();
+                }
+                hit
+            };
+            srv |= item(ui, icon::HARD_DRIVES, tr("Choose server", "เลือกเซิร์ฟเวอร์"));
+            ui.separator();
+            if item(ui, icon::CHECKS, tr("Mark as watched up to here", "ทำเครื่องหมายว่าดูถึงตอนนี้")) {
+                mark = Some(Mark::UpTo);
+            }
+            let seen = c.progress.is_some_and(|f| f >= 0.9);
+            if item(ui, if seen { icon::EYE_SLASH } else { icon::EYE }, if seen { tr("Mark as unwatched", "ทำเครื่องหมายว่ายังไม่ได้ดู") } else { tr("Mark as watched", "ทำเครื่องหมายว่าดูแล้ว") }) {
+                mark = Some(Mark::One);
+            }
+            if item(ui, icon::ERASER, tr("Clear all marks", "ล้างเครื่องหมายทั้งหมด")) {
+                mark = Some(Mark::Clear);
+            }
+        };
+        egui::Popup::menu(&b).show(&mut menu);
+        resp.context_menu(&mut menu);
+    }
 
     // download: arrow / ring with the progress / tick when on disk
     let dr = Rect::from_center_size(pos2(rect.max.x - 66.0, rect.center().y), vec2(34.0, 34.0));
     let tip = match c.dl {
         None => crate::i18n::tr("Download", "ดาวน์โหลด"),
-        Some(f) if f >= 1.0 => crate::i18n::tr("Downloaded — in the Downloads tab", "ดาวน์โหลดแล้ว — อยู่ในแท็บดาวน์โหลด"),
+        Some(f) if f >= 1.0 => crate::i18n::tr("Downloaded", "ดาวน์โหลดแล้ว"),
         Some(_) => crate::i18n::tr("Downloading…", "กำลังดาวน์โหลด…"),
     };
     let d = ui
@@ -473,8 +512,8 @@ pub fn episode_card(
         }
     }
     let download = d.clicked();
-    let play = !srv && !download && resp.on_hover_cursor(CursorIcon::PointingHand).clicked();
-    EpClick { play, servers: srv, download }
+    let play = !b.hovered() && !srv && !download && resp.on_hover_cursor(CursorIcon::PointingHand).clicked();
+    EpClick { play, servers: srv, download, mark }
 }
 
 // ------------------------------------------------------------------ controls
@@ -820,7 +859,7 @@ pub fn search_bar(ui: &mut Ui, text: &mut String, hint: &str, focus: bool) -> Se
     let ir = ui
         .interact(Rect::from_center_size(img_c, vec2(38.0, 38.0)), id.with("image"), Sense::click())
         .on_hover_cursor(CursorIcon::PointingHand)
-        .on_hover_text(crate::i18n::tr("Search by picture — which anime / episode / moment is a screenshot from?", "ค้นหาด้วยภาพ — ภาพหน้าจอนี้มาจากเรื่องไหน ตอนไหน นาทีไหน"));
+        .on_hover_text(crate::i18n::tr("Search by image", "ค้นหาด้วยรูป"));
     let ihv = ui.ctx().animate_bool_with_time(id.with("image_h"), ir.hovered(), 0.12);
     ui.painter().circle_filled(img_c, 17.0, CARD_HI.gamma_multiply(ihv));
     ui.painter().text(img_c, Align2::CENTER_CENTER, icon::IMAGE_SQUARE, regular(21.0), lerp_color(MUTED, ACCENT_HI, ihv.max(f * 0.4)));
@@ -895,6 +934,63 @@ pub fn health_color(ok: Option<bool>, ms: u128) -> Color32 {
         Some(true) if ms > 2500 => WARN,
         Some(true) => GOOD,
     }
+}
+
+/// Settings that belong together, on one card under a small heading.
+pub fn group(ui: &mut Ui, title: &str, add: impl FnOnce(&mut Ui)) {
+    ui.add_space(16.0);
+    if !title.is_empty() {
+        ui.label(RichText::new(title).font(bold(14.0)).color(MUTED));
+        ui.add_space(4.0);
+    }
+    egui::Frame::new().fill(BAR).corner_radius(CornerRadius::same(12)).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.spacing_mut().item_spacing.y = 0.0;
+        add(ui);
+    });
+}
+
+fn row(ui: &mut Ui, glyph: &str, title: &str, detail: &str, color: Color32, sense: Sense, add: impl FnOnce(&mut Ui)) -> Response {
+    let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), if detail.is_empty() { 50.0 } else { 60.0 }), sense);
+    if sense.senses_click() {
+        let h = ui.ctx().animate_bool_with_time(resp.id.with("hov"), resp.hovered(), 0.12);
+        ui.painter().rect_filled(r, CornerRadius::same(12), PANEL.gamma_multiply(h * 0.7));
+    }
+    let y = r.center().y;
+    let p = ui.painter();
+    p.text(pos2(r.min.x + 28.0, y), Align2::CENTER_CENTER, glyph, regular(20.0), if color == TEXT { MUTED } else { color });
+    p.text(pos2(r.min.x + 54.0, if detail.is_empty() { y } else { y - 10.0 }), Align2::LEFT_CENTER, title, regular(15.0), color);
+    if !detail.is_empty() {
+        p.text(pos2(r.min.x + 54.0, y + 11.0), Align2::LEFT_CENTER, detail, regular(12.5), MUTED);
+    }
+    let mut right = ui.new_child(egui::UiBuilder::new().max_rect(r.shrink2(vec2(16.0, 0.0))).layout(egui::Layout::right_to_left(egui::Align::Center)));
+    add(&mut right);
+    resp
+}
+
+/// A setting with its control on the right.
+pub fn setting(ui: &mut Ui, glyph: &str, title: &str, detail: &str, add: impl FnOnce(&mut Ui)) {
+    row(ui, glyph, title, detail, TEXT, Sense::hover(), add);
+}
+
+/// A row that does something when it is clicked.
+pub fn action(ui: &mut Ui, glyph: &str, title: &str, detail: &str, color: Color32) -> bool {
+    let r = row(ui, glyph, title, detail, color, Sense::click(), |_| {});
+    r.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, title));
+    r.on_hover_cursor(CursorIcon::PointingHand).clicked()
+}
+
+/// An on/off setting; the whole row turns it. True when it changed.
+pub fn toggle(ui: &mut Ui, glyph: &str, title: &str, detail: &str, on: &mut bool) -> bool {
+    let mut hit = false;
+    let r = row(ui, glyph, title, detail, TEXT, Sense::click(), |ui| hit = switch(ui, on).changed());
+    if !hit && r.clicked() {
+        *on = !*on;
+        hit = true;
+    }
+    r.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Checkbox, true, *on, title));
+    r.on_hover_cursor(CursorIcon::PointingHand);
+    hit
 }
 
 /// An on/off switch (pill with a knob that slides).

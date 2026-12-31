@@ -1,0 +1,42 @@
+# /etc/systemd/system/waku-server.service
+[Unit]
+Description=Waku accounts and sync
+After=network.target
+
+[Service]
+ExecStart=/usr/local/bin/waku-server
+Environment=WAKU_DB=/var/lib/waku/waku.db
+Environment=WAKU_LISTEN=127.0.0.1:8090
+Environment=WAKU_MAX_USERS=2000
+# memory used for a password check or an upload goes back to the system at once
+Environment=MALLOC_ARENA_MAX=1 MALLOC_MMAP_THRESHOLD_=65536 MALLOC_TRIM_THRESHOLD_=131072
+Restart=always
+RestartSec=2
+# The other programs on this server come first: this one can never take more than this.
+MemoryHigh=64M
+MemoryMax=96M
+MemorySwapMax=0
+CPUWeight=50
+TasksMax=16
+DynamicUser=yes
+StateDirectory=waku
+StateDirectoryMode=0700
+UMask=0077
+LimitCORE=0
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+SystemCallFilter=@system-service
+
+[Install]
+WantedBy=multi-user.target

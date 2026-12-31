@@ -37,6 +37,9 @@ fun JSONArray?.strings(): List<String> = if (this == null) emptyList() else List
 /** optString gives "null" for JSON null: this gives null. */
 fun JSONObject.str(k: String): String? = if (isNull(k)) null else optString(k).ifEmpty { null }
 
+/** The core names episodes in English. */
+fun JSONObject.epName(k: String = "label") = optString(k).replace("Episode", "ตอนที่").replace("(Dub)", "(พากย์)")
+
 class App : Application(), SingletonImageLoader.Factory {
     override fun newImageLoader(context: PlatformContext) = imageLoader(context)
 

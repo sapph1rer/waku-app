@@ -5,7 +5,7 @@ use crate::app::{Alts, Tab, WakuApp};
 use crate::i18n::{self, tr};
 use crate::theme::*;
 use crate::trf;
-use crate::widgets::{self, EpCard, backdrop, badge, episode_card};
+use crate::widgets::{self, EpCard, Mark, backdrop, badge, episode_card};
 use egui::{
     Color32, CornerRadius, CursorIcon, Frame, Margin, Rect, RichText, Sense, Stroke, Ui, pos2, vec2,
 };
@@ -23,6 +23,8 @@ enum Act {
     Pick(Episode),
     Download(Episode),
     DownloadAll(Vec<Episode>),
+    /// watched or not, by hand; with the episode that becomes the last one watched
+    Mark(Vec<Episode>, bool, Option<Episode>),
     Open(AnimeCard),
     ToggleList,
     Tab(Tab),
@@ -324,7 +326,7 @@ impl WakuApp {
                 if let Some((e, at)) = &scene {
                     let s = i18n::ep_short(e);
                     let t = crate::scene::mmss(*at);
-                    if widgets::play_button(&mut h, &trf!("Play {s} from {t} (the scene you searched)", "เล่น {s} จาก {t} (ฉากที่ค้นหา)")).clicked() {
+                    if widgets::play_button(&mut h, &trf!("Play {s} from {t}", "เล่น {s} จากนาที {t}")).clicked() {
                         self.start_once = Some((e.url.clone(), *at));
                         self.scene.jump = None;
                         act = Some(Act::Play(e.clone()));
@@ -353,8 +355,8 @@ impl WakuApp {
                         (None, None) => {
                             ui.label(
                                 RichText::new(tr(
-                                    "No episodes on this source yet",
-                                    "ยังไม่มีตอนในแหล่งนี้",
+                                    "No episodes yet",
+                                    "ยังไม่มีตอน",
                                 ))
                                 .color(MUTED),
                             );
@@ -373,13 +375,17 @@ impl WakuApp {
                         &format!("{}  {}", icon::MAGNIFYING_GLASS, tr("Identify", "ระบุเรื่อง")),
                     )
                     .on_hover_text(tr(
-                        "Wrong anime? Pick the right one (also on right-click)",
-                        "ข้อมูลไม่ตรง? เลือกเรื่องที่ถูกต้อง (คลิกขวาก็ได้)",
+                        "Wrong anime?",
+                        "ข้อมูลไม่ตรง?",
                     ));
                     if r.clicked() {
                         card_act = Some(crate::metaui::CardAct::Identify(card.clone()));
                     }
                 });
+                if in_list {
+                    h.add_space(10.0);
+                    h.horizontal(|ui| self.list_controls(ui, &d.url));
+                }
             }
         }
 
@@ -469,6 +475,16 @@ impl WakuApp {
                     self.download_episodes(&c, eps);
                 }
             }
+            Some(Act::Mark(eps, seen, last)) => {
+                if let (Some(Ok(d)), Some(e), false) = (&data, &last, self.settings.incognito) {
+                    let mut c = d.card();
+                    c.poster = c.poster.or(card.poster.clone());
+                    self.lib.watched(&c, e.num, &e.label, &e.url, e.dub);
+                }
+                let urls: Vec<String> = eps.into_iter().map(|e| e.url).collect();
+                self.lib.mark(&urls, seen);
+                self.lib.save();
+            }
             Some(Act::Open(c)) => self.open(&c),
             Some(Act::ToggleList) => {
                 if let Some(Ok(d)) = &data {
@@ -531,8 +547,8 @@ impl WakuApp {
                 ui,
                 icon::LIST_NUMBERS,
                 tr(
-                    "No episode list found — try Other Sources, or test this source in Settings",
-                    "ไม่พบรายชื่อตอน — ลองแท็บแหล่งอื่น หรือทดสอบแหล่งในหน้าตั้งค่า",
+                    "No episodes found. Try another source.",
+                    "ไม่พบตอน โปรดลองแหล่งอื่น",
                 ),
             );
             return;
@@ -552,7 +568,6 @@ impl WakuApp {
                 .or_else(|| d.episodes.iter().find(|e| e.dub == h.dub && (e.num - h.ep_num).abs() < 0.001))
                 .map(|e| e.url.clone())
         });
-        let last_ep = last_url.as_ref().and_then(|u| d.episodes.iter().find(|e| &e.url == u));
 
         // the season column's panel runs down beside the whole episode list (drawn once its height is known)
         let col_w = 220.0;
@@ -680,9 +695,7 @@ impl WakuApp {
                 for e in eps {
                     let frac = self.lib.fraction(&e.url);
                     let is_last = last_url.as_deref() == Some(e.url.as_str());
-                    // earlier episodes of the same track/season count as watched (history keeps one entry per show)
-                    let before_last = last_ep.is_some_and(|l| l.dub == e.dub && (l.season, l.num) > (e.season, e.num));
-                    let seen = frac.is_some_and(|f| f > 0.9) || before_last || (is_last && frac.is_none());
+                    let seen = frac.map_or(is_last, |f| f >= 0.9);
                     let n = fmt_num(e.num);
                     let em = m
                         .filter(|_| use_meta && e.num.fract() == 0.0)
@@ -737,6 +750,13 @@ impl WakuApp {
                     if k.download {
                         *act = Some(Act::Download(e.clone()));
                     }
+                    let on_track = || d.episodes.iter().filter(|x| x.dub == track);
+                    *act = match k.mark {
+                        Some(Mark::UpTo) => Some(Act::Mark(on_track().take_while(|x| x.url != e.url).chain([e]).cloned().collect(), true, Some(e.clone()))),
+                        Some(Mark::One) => Some(Act::Mark(vec![e.clone()], !seen, None)),
+                        Some(Mark::Clear) => Some(Act::Mark(on_track().cloned().collect(), false, None)),
+                        None => act.take(),
+                    };
                 }
             });
         });
@@ -787,7 +807,7 @@ impl WakuApp {
             });
             match m {
                 None => {
-                    ui.label(RichText::new(tr("Not identified — titles, covers and episode names come from the site only.", "ยังไม่ได้ระบุเรื่อง — ชื่อ ปก และชื่อตอนมาจากเว็บอย่างเดียว")).color(MUTED));
+                    ui.label(RichText::new(tr("No matching AniList entry.", "ไม่พบข้อมูลที่ตรงกันใน AniList")).color(MUTED));
                 }
                 Some(m) => {
                     egui::Grid::new("meta_grid").num_columns(2).spacing([30.0, 8.0]).show(ui, |ui| {
@@ -854,8 +874,8 @@ impl WakuApp {
                 ui,
                 icon::SWAP,
                 tr(
-                    "This title was not found on other sources",
-                    "ไม่พบเรื่องนี้ในแหล่งอื่น",
+                    "Not available from other sources",
+                    "ไม่พบในแหล่งอื่น",
                 ),
             ),
             Alts::Done(list) => {
@@ -949,7 +969,7 @@ impl WakuApp {
         let mut close = false;
         let mut chosen = None;
         let title = format!(
-            "{} — {}",
+            "{} · {}",
             truncate(&p.detail.title, 50),
             i18n::ep_name(&p.ep)
         );

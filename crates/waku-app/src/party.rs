@@ -242,7 +242,7 @@ impl Party {
 fn relay_party(server: &str, code: Option<&str>, name: String, tx: std::sync::mpsc::Sender<Msg>, ctx: egui::Context) -> Result<Party, String> {
     let host = code.is_none();
     let code = match code {
-        Some(c) => crate::relay::normalize(c).ok_or_else(|| tr("A room code has 8 letters / digits, like K7F3-9QMX", "รหัสห้องมี 8 ตัว เช่น K7F3-9QMX").to_string())?,
+        Some(c) => crate::relay::normalize(c).ok_or_else(|| tr("Enter an 8-character room code", "รหัสห้องต้องมี 8 ตัวอักษร").to_string())?,
         None => crate::relay::new_code(),
     };
     let relay = crate::relay::start(server, &code, tx, ctx);
@@ -656,7 +656,7 @@ impl WakuApp {
     pub fn party_closed(&mut self) {
         if self.party.as_ref().is_some_and(|p| !p.is_host()) {
             self.party = None;
-            self.notify(tr("The watch party ended (the host left or the connection dropped)", "ปาร์ตี้จบแล้ว (ผู้จัดออกหรือการเชื่อมต่อหลุด)"));
+            self.notify(tr("The watch party has ended", "ปาร์ตี้สิ้นสุดแล้ว"));
         }
     }
 
@@ -681,8 +681,8 @@ impl WakuApp {
             .show(ctx, |ui| {
                 ui.label(
                     RichText::new(tr(
-                        "Watch the same episode together, in sync: play, pause, seek and episode changes follow everyone, plus chat. Each player streams the video itself.",
-                        "ดูตอนเดียวกันพร้อมกัน: เล่น หยุด เลื่อน และเปลี่ยนตอนตามกันทุกคน มีแชท — แต่ละเครื่องโหลดวิดีโอเอง",
+                        "Watch in sync and chat with friends.",
+                        "ดูพร้อมกันและแชทกับเพื่อน",
                     ))
                     .color(MUTED),
                 );
@@ -695,11 +695,11 @@ impl WakuApp {
                 });
                 ui.add_space(12.0);
                 ui.horizontal(|ui| {
-                    if widgets::chip(ui, &format!("{}  {}", icon::GLOBE, tr("Over the internet (room code)", "ผ่านอินเทอร์เน็ต (รหัสห้อง)")), !self.party_ui.lan, None).clicked() {
+                    if widgets::chip(ui, &format!("{}  {}", icon::GLOBE, tr("Online", "ออนไลน์")), !self.party_ui.lan, None).clicked() {
                         self.party_ui.lan = false;
                         self.party_ui.error = None;
                     }
-                    if widgets::chip(ui, &format!("{}  {}", icon::WIFI_HIGH, tr("Same network (IP)", "วงเดียวกัน (IP)")), self.party_ui.lan, None).clicked() {
+                    if widgets::chip(ui, &format!("{}  {}", icon::WIFI_HIGH, tr("Local network", "เครือข่ายเดียวกัน")), self.party_ui.lan, None).clicked() {
                         self.party_ui.lan = true;
                         self.party_ui.error = None;
                     }
@@ -719,7 +719,7 @@ impl WakuApp {
                         }
                     }
                     ui.add_space(14.0);
-                    ui.label(RichText::new(tr("…or join with a friend's room code", "…หรือเข้าห้องด้วยรหัสของเพื่อน")).color(MUTED));
+                    ui.label(RichText::new(tr("Join with a room code", "เข้าร่วมด้วยรหัสห้อง")).color(MUTED));
                     ui.horizontal(|ui| {
                         let r = ui.add(egui::TextEdit::singleline(&mut self.party_ui.join_code).hint_text("K7F3-9QMX").font(egui::TextStyle::Monospace).desired_width(160.0));
                         let go = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
@@ -736,7 +736,7 @@ impl WakuApp {
                         }
                     });
                 } else {
-                    if widgets::play_button(ui, tr("Host on this network", "เปิดห้องในวงนี้")).clicked() {
+                    if widgets::play_button(ui, tr("Create a room", "สร้างห้อง")).clicked() {
                         self.settings.save();
                         match host(PORT, self.party_name(), self.tx.clone(), self.ctx.clone()) {
                             Ok(p) => {
@@ -748,7 +748,7 @@ impl WakuApp {
                         }
                     }
                     ui.add_space(14.0);
-                    ui.label(RichText::new(tr("…or join a friend's party", "…หรือเข้าห้องของเพื่อน")).color(MUTED));
+                    ui.label(RichText::new(tr("Join with an address", "เข้าร่วมด้วยที่อยู่ IP")).color(MUTED));
                     ui.horizontal(|ui| {
                         let r = ui.add(egui::TextEdit::singleline(&mut self.party_ui.join_addr).hint_text("192.168.1.20:47800").desired_width(220.0));
                         let go = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
@@ -772,13 +772,13 @@ impl WakuApp {
                 ui.add_space(10.0);
                 let note = if self.party_ui.lan {
                     tr(
-                        "Everyone on the same Wi-Fi / LAN (or the same VPN such as Tailscale). Fastest: the position is checked every 3 seconds.",
-                        "ทุกคนอยู่ Wi-Fi / LAN เดียวกัน (หรือ VPN เดียวกันอย่าง Tailscale) — เร็วสุด ตรวจตำแหน่งทุก 3 วินาที",
+                        "Everyone must be on the same Wi-Fi, LAN or VPN.",
+                        "ทุกคนต้องอยู่ใน Wi-Fi, LAN หรือ VPN เดียวกัน",
                     )
                 } else {
                     tr(
-                        "Works from anywhere, no setup. Messages pass through ntfy.sh encrypted with the room code (AES-256): ntfy.sh and anyone without the code see only scrambled text. Give the code only to friends. ntfy.sh allows ~250 messages a day per connection, so only play / pause / seek / episode / chat are sent.",
-                        "ใช้ได้จากทุกที่ ไม่ต้องตั้งค่า — ข้อความผ่าน ntfy.sh โดยเข้ารหัสด้วยรหัสห้อง (AES-256): ntfy.sh และคนที่ไม่มีรหัสเห็นแค่ข้อความที่อ่านไม่ออก ให้รหัสเฉพาะเพื่อน — ntfy.sh จำกัดประมาณ 250 ข้อความ/วัน/เน็ต จึงส่งเฉพาะ เล่น/หยุด/เลื่อน/เปลี่ยนตอน/แชท",
+                        "Messages are encrypted and relayed through ntfy.sh. Anyone with the room code can join.",
+                        "ข้อความถูกเข้ารหัสและส่งผ่าน ntfy.sh ผู้ที่มีรหัสห้องสามารถเข้าร่วมได้",
                     )
                 };
                 ui.label(RichText::new(note).size(11.5).color(DIM));
@@ -836,10 +836,10 @@ impl WakuApp {
                 // in step with the room?
                 if let Some(g) = gap {
                     let (txt, col) = if g.abs() <= 0.15 {
-                        (tr("In sync with the room", "ตรงกับห้องแล้ว").to_string(), GOOD)
+                        (tr("In sync", "ตรงกันแล้ว").to_string(), GOOD)
                     } else {
                         let s = format!("{:.1}", g.abs());
-                        let t = if g > 0.0 { crate::trf!("Catching up — {s} s behind", "กำลังตามห้อง — ช้ากว่า {s} วิ") } else { crate::trf!("Easing back — {s} s ahead", "กำลังรอห้อง — เร็วกว่า {s} วิ") };
+                        let t = if g > 0.0 { crate::trf!("{s} s behind", "ช้ากว่า {s} วินาที") } else { crate::trf!("{s} s ahead", "เร็วกว่า {s} วินาที") };
                         (t, WARN)
                     };
                     ui.label(RichText::new(format!("{}  {txt}", icon::CLOCK_CLOCKWISE)).size(12.0).color(col));

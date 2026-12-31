@@ -5,7 +5,7 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
-    <!-- backup: only History / My List / settings, never the WebView's cookies -->
+    <!-- backup: only History / My List / settings, never the WebView's cookies or the account's key -->
     <application
         android:name=".App"
         android:icon="@mipmap/ic_launcher"

@@ -3,6 +3,7 @@
 use crate::model::AnimeCard;
 use crate::profile::config_dir;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -105,6 +106,8 @@ pub struct Settings {
     pub auto_update_sources: bool,
     /// Resume episodes from where they were left.
     pub resume: bool,
+    /// keep nothing about what is watched or searched
+    pub incognito: bool,
     /// Latest searches, newest first (shown as shortcuts on the Search page).
     pub recent_searches: Vec<String>,
 }
@@ -149,6 +152,7 @@ impl Default for Settings {
             adult_sources: false,
             auto_update_sources: true,
             resume: true,
+            incognito: false,
             recent_searches: Vec::new(),
         }
     }
@@ -194,7 +198,32 @@ pub struct Library {
     pub my_list: Vec<AnimeCard>,
     pub history: Vec<HistoryEntry>,
     /// episode url -> how far it was watched
-    pub progress: std::collections::HashMap<String, Progress>,
+    pub progress: BTreeMap<String, Progress>,
+    /// when something was added or taken away, so that another device can tell "removed" from "never had it":
+    /// `l:` + series url (My List), `h:` + series url (history entry removed), `p:` + episode url (mark removed)
+    pub stamps: BTreeMap<String, u64>,
+    /// small things an app keeps with the library (My List status and groups); the newest value wins
+    pub notes: BTreeMap<String, Note>,
+    /// what the account's server has of this (see `account.rs`)
+    pub sync: SyncState,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Note {
+    pub value: serde_json::Value,
+    pub when: u64,
+}
+
+/// Kept inside the library file: if that file is ever lost, this is lost too and the next sync fetches everything
+/// instead of uploading an empty library.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SyncState {
+    pub user: String,
+    pub version: u64,
+    /// hash of what was uploaded last
+    pub sent: String,
+    pub when: u64,
 }
 
 impl Library {
@@ -221,6 +250,7 @@ impl Library {
         } else {
             self.my_list.insert(0, card.clone());
         }
+        self.stamp("l:", &card.url);
         self.save();
     }
 
@@ -277,14 +307,71 @@ impl Library {
             h.pos = pos;
             h.dur = dur;
         }
-        // keep the file small: newest 2000 episodes
-        if self.progress.len() > 2000 {
-            let mut v: Vec<(String, u64)> = self.progress.iter().map(|(k, p)| (k.clone(), p.when)).collect();
-            v.sort_by_key(|x| std::cmp::Reverse(x.1));
-            for (k, _) in v.into_iter().skip(2000) {
-                self.progress.remove(&k);
+        self.shrink();
+    }
+
+    /// Keep the file small: the newest 2000 episodes and 3000 stamps.
+    fn shrink(&mut self) {
+        fn newest<T>(m: &mut BTreeMap<String, T>, max: usize, when: impl Fn(&T) -> u64) {
+            if m.len() > max {
+                let mut v: Vec<(u64, String)> = m.iter().map(|(k, x)| (when(x), k.clone())).collect();
+                v.sort_by(|a, b| b.cmp(a));
+                for (_, k) in v.into_iter().skip(max) {
+                    m.remove(&k);
+                }
             }
         }
+        newest(&mut self.progress, 2000, |p| p.when);
+        newest(&mut self.stamps, 3000, |t| *t);
+    }
+
+    fn stamp(&mut self, kind: &str, url: &str) {
+        self.stamps.insert(format!("{kind}{url}"), now());
+    }
+
+    /// Set a note; `Null` removes it on every device. Saved by the caller.
+    pub fn note(&mut self, key: &str, value: serde_json::Value) {
+        self.notes.insert(key.into(), Note { value, when: now() });
+    }
+
+    /// Where a My List show stands (watching, plan, done, hold); until one is picked it follows History.
+    pub fn status(&self, url: &str) -> &str {
+        let picked = self.notes.get(&format!("status:{url}")).and_then(|n| n.value.as_str());
+        picked.unwrap_or(if self.history.iter().any(|h| h.card.url == url) { "watching" } else { "plan" })
+    }
+
+    /// The user's groups of My List shows (name, page addresses), in the order they were made.
+    pub fn groups(&self) -> Vec<(String, Vec<String>)> {
+        let mut all: Vec<_> = self.notes.iter().filter_map(|(k, n)| Some((k.strip_prefix("group:")?, n.value.as_object()?))).collect();
+        all.sort_by_key(|(name, g)| (g.get("made").and_then(|m| m.as_u64()), *name));
+        let urls = |g: &serde_json::Map<String, serde_json::Value>| g.get("urls").and_then(|u| u.as_array()).into_iter().flatten().filter_map(|u| u.as_str().map(String::from)).collect();
+        all.into_iter().map(|(name, g)| (name.to_string(), urls(g))).collect()
+    }
+
+    /// These change notes: saved by the caller.
+    pub fn create_group(&mut self, name: &str) {
+        if self.groups().iter().all(|g| g.0 != name) {
+            let made = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
+            self.note(&format!("group:{name}"), serde_json::json!({ "urls": [], "made": made }));
+        }
+    }
+
+    pub fn put_in_group(&mut self, name: &str, url: &str, inside: bool) {
+        let key = format!("group:{name}");
+        let Some(mut g) = self.notes.get(&key).map(|n| n.value.clone()) else { return };
+        let Some(urls) = g.get_mut("urls").and_then(|u| u.as_array_mut()) else { return };
+        urls.retain(|u| u != url);
+        if inside {
+            urls.push(url.into());
+        }
+        self.note(&key, g);
+    }
+
+    /// Keeps its place and its shows.
+    pub fn rename_group(&mut self, from: &str, to: &str) {
+        let Some(g) = self.notes.get(&format!("group:{from}")).map(|n| n.value.clone()).filter(|_| from != to) else { return };
+        self.note(&format!("group:{to}"), g);
+        self.note(&format!("group:{from}"), serde_json::Value::Null);
     }
 
     /// Marked by hand: these episodes were watched to the end (somewhere else, perhaps), or were not watched at all.
@@ -296,8 +383,11 @@ impl Library {
                 self.set_progress(u, dur, dur, true);
             }
         } else {
-            self.progress.retain(|u, _| !ep_urls.contains(u));
-            self.history.retain(|h| !ep_urls.contains(&h.ep_url));
+            for u in ep_urls.iter().filter(|u| self.progress.contains_key(*u)).cloned().collect::<Vec<_>>() {
+                self.progress.remove(&u);
+                self.stamp("p:", &u);
+            }
+            self.forget(|h| ep_urls.contains(&h.ep_url));
         }
     }
 
@@ -320,11 +410,121 @@ impl Library {
 
     /// Forget a show's history entry (it was recorded but never really played).
     pub fn unwatch(&mut self, ep_url: &str) {
-        let n = self.history.len();
-        self.history.retain(|h| h.ep_url != ep_url);
-        if self.history.len() != n {
+        if self.forget(|h| h.ep_url == ep_url) {
             self.save();
         }
+    }
+
+    /// Take these entries out of the history, on the account's other devices too.
+    fn forget(&mut self, which: impl Fn(&HistoryEntry) -> bool) -> bool {
+        let (gone, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut self.history).into_iter().partition(|h| which(h));
+        self.history = kept;
+        for h in &gone {
+            self.stamp("h:", &h.card.url);
+        }
+        !gone.is_empty()
+    }
+
+    pub fn clear_history(&mut self) {
+        self.forget(|_| true);
+        self.save();
+    }
+
+    /// Add what another device did. Both sides reach the same result whichever merges first: the newer change wins,
+    /// and at the same second `other` (what the server has).
+    // shortcut: trusts the devices' clocks; use the server's time if a wrong clock ever turns out to be a problem
+    pub fn merge(&mut self, other: &Library) {
+        fn pick<'a, T>(ours: Option<(u64, &'a T)>, theirs: Option<(u64, &'a T)>) -> Option<&'a T> {
+            match (ours, theirs) {
+                (Some(a), Some(b)) => Some(if a.0 > b.0 { a.1 } else { b.1 }),
+                (a, b) => b.or(a).map(|x| x.1),
+            }
+        }
+        // the same card without its picture on one side
+        fn pictured(mut c: AnimeCard, a: &AnimeCard, b: Option<&AnimeCard>) -> AnimeCard {
+            c.poster = c.poster.or_else(|| a.poster.clone()).or_else(|| b.and_then(|b| b.poster.clone()));
+            c
+        }
+
+        let at = |l: &Library, u: &str| l.stamps.get(&format!("l:{u}")).copied().unwrap_or(0);
+        let mut list: Vec<(u64, AnimeCard)> = Vec::new();
+        for c in other.my_list.iter().chain(&self.my_list) {
+            if list.iter().any(|x| x.1.url == c.url) {
+                continue;
+            }
+            let (ours, theirs) = (self.my_list.iter().find(|x| x.url == c.url), other.my_list.iter().find(|x| x.url == c.url));
+            let (a, b) = (at(self, &c.url), at(other, &c.url));
+            let keep = match a.cmp(&b) {
+                std::cmp::Ordering::Greater => ours.is_some(),
+                std::cmp::Ordering::Less => theirs.is_some(),
+                std::cmp::Ordering::Equal => true,
+            };
+            if keep {
+                list.push((a.max(b), pictured(c.clone(), c, ours)));
+            }
+        }
+        list.sort_by_key(|x| std::cmp::Reverse(x.0));
+
+        for (k, t) in &other.stamps {
+            let mine = self.stamps.entry(k.clone()).or_default();
+            *mine = (*mine).max(*t);
+        }
+        self.my_list = list.into_iter().map(|x| x.1).collect();
+
+        for (k, n) in &other.notes {
+            if self.notes.get(k).is_none_or(|m| m.when <= n.when) {
+                self.notes.insert(k.clone(), n.clone());
+            }
+        }
+
+        for (k, p) in &other.progress {
+            if self.progress.get(k).is_none_or(|m| m.when <= p.when) {
+                self.progress.insert(k.clone(), p.clone());
+            }
+        }
+        let stamps = &self.stamps;
+        let gone = |kind: &str, url: &str, when: u64| stamps.get(&format!("{kind}{url}")).is_some_and(|t| *t >= when);
+        self.progress.retain(|k, p| !gone("p:", k, p.when));
+
+        let mut hist: Vec<HistoryEntry> = Vec::new();
+        for h in other.history.iter().chain(&self.history) {
+            if hist.iter().any(|x| x.card.url == h.card.url) {
+                continue;
+            }
+            let ours = self.history.iter().find(|x| x.card.url == h.card.url);
+            let theirs = other.history.iter().find(|x| x.card.url == h.card.url);
+            let Some(best) = pick(ours.map(|x| (x.when, x)), theirs.map(|x| (x.when, x))) else { continue };
+            if !gone("h:", &best.card.url, best.when) {
+                let mut best = best.clone();
+                best.card = pictured(best.card, &h.card, ours.map(|x| &x.card));
+                if let Some(p) = self.progress.get(&best.ep_url) {
+                    (best.pos, best.dur) = (p.pos, p.dur);
+                }
+                hist.push(best);
+            }
+        }
+        self.history = hist;
+        self.dedupe_history();
+        self.history.truncate(200);
+        self.shrink();
+    }
+
+    /// The library without what belongs to certain sites (`theirs`: is this source id, or address, one of them?),
+    /// and without this device's own bookkeeping.
+    pub fn without(&self, theirs: impl Fn(&str) -> bool) -> Library {
+        let mut l = self.clone();
+        l.sync = SyncState::default();
+        l.my_list.retain(|c| !theirs(&c.source) && !theirs(&c.url));
+        l.history.retain(|h| !theirs(&h.card.source) && !theirs(&h.card.url) && !theirs(&h.ep_url));
+        l.progress.retain(|k, _| !theirs(k));
+        l.stamps.retain(|k, _| !theirs(k));
+        l.notes.retain(|k, _| !theirs(k));
+        for n in l.notes.values_mut() {
+            for urls in n.value.as_object_mut().into_iter().flat_map(|o| o.values_mut()).filter_map(|v| v.as_array_mut()) {
+                urls.retain(|u| !u.as_str().is_some_and(&theirs));
+            }
+        }
+        l
     }
 
     /// Clean-up at start: older versions recorded an entry per site (also for sites that failed to play), so the
@@ -338,7 +538,7 @@ impl Library {
             match kept.iter_mut().find(|k| crate::text::same_show(&k.card.title, &h.card.title)) {
                 Some(k) => {
                     // the newer one stays unless it never played and the older one did
-                    let played = |e: &HistoryEntry, lib: &std::collections::HashMap<String, Progress>| lib.get(&e.ep_url).is_some_and(|p| p.pos > 5.0);
+                    let played = |e: &HistoryEntry, lib: &BTreeMap<String, Progress>| lib.get(&e.ep_url).is_some_and(|p| p.pos > 5.0);
                     if !played(k, &self.progress) && played(&h, &self.progress) {
                         *k = h;
                     }
@@ -367,5 +567,88 @@ mod tests {
         assert_eq!(l.fraction(&urls[2]), None);
         l.mark(&urls[1..], false);
         assert_eq!((l.fraction(&urls[0]), l.fraction(&urls[1])), (Some(1.0), None));
+    }
+
+    fn card(n: &str) -> AnimeCard {
+        AnimeCard { source: "x".into(), url: format!("https://x/{n}"), title: n.into(), poster: None, badge: None }
+    }
+    fn entry(n: &str, ep: u32, when: u64) -> HistoryEntry {
+        HistoryEntry { card: card(n), ep_num: ep as f32, ep_label: String::new(), ep_url: format!("https://x/{n}/{ep}"), when, dub: false, pos: 0.0, dur: 0.0 }
+    }
+    fn json(l: &Library) -> String {
+        serde_json::to_string(&l.without(|_| false)).unwrap()
+    }
+
+    #[test]
+    fn groups_and_status() {
+        let mut l = Library::default();
+        l.create_group("b");
+        l.note("group:a", serde_json::json!({ "urls": ["x"], "made": 1 })); // as the phone writes it
+        l.put_in_group("b", "y", true);
+        l.put_in_group("b", "y", true);
+        assert_eq!(l.groups(), [("a".into(), vec!["x".to_string()]), ("b".into(), vec!["y".to_string()])]);
+        l.rename_group("a", "z");
+        l.put_in_group("z", "x", false);
+        assert_eq!(l.groups(), [("z".into(), vec![]), ("b".into(), vec!["y".to_string()])]);
+        l.note("group:b", serde_json::Value::Null);
+        assert_eq!(l.groups().len(), 1);
+        assert_eq!(l.status("https://x/naruto"), "plan");
+        l.history = vec![entry("naruto", 3, 100)];
+        assert_eq!(l.status(&l.history[0].card.url.clone()), "watching");
+        l.note(&format!("status:{}", l.history[0].card.url), "done".into());
+        assert_eq!(l.status(&l.history[0].card.url.clone()), "done");
+    }
+
+    #[test]
+    fn two_devices() {
+        let (mut pc, mut phone) = (Library::default(), Library::default());
+        // both had something before there were accounts
+        pc.my_list = vec![card("naruto"), card("bleach")];
+        phone.my_list = vec![card("frieren"), card("bleach")];
+        phone.my_list[1].poster = Some("p.jpg".into());
+        pc.history = vec![entry("naruto", 3, 100)];
+        phone.history = vec![entry("naruto", 5, 200), entry("frieren", 1, 50)];
+        phone.progress.insert("https://x/naruto/5".into(), Progress { pos: 60.0, dur: 1400.0, when: 210 });
+        phone.notes.insert("groups".into(), Note { value: serde_json::json!({"a": ["https://x/bleach"]}), when: 5 });
+        let mut server = pc.clone();
+        server.merge(&phone);
+        phone.merge(&server);
+        pc.merge(&server);
+        assert_eq!(json(&pc), json(&phone));
+        assert_eq!(pc.my_list.len(), 3);
+        assert!(pc.my_list.iter().any(|c| c.title == "bleach" && c.poster.is_some()), "the picture one side had");
+        assert_eq!((pc.history[0].ep_num, pc.history[0].pos), (5.0, 60.0), "the later episode, where it was left");
+        assert_eq!(pc.notes["groups"].value["a"][0], "https://x/bleach");
+
+        // removed on one device: it does not come back from the other
+        pc.my_list.retain(|c| c.title != "bleach");
+        pc.stamps.insert("l:https://x/bleach".into(), 300);
+        pc.clear_history();
+        pc.mark(&["https://x/naruto/5".into()], false);
+        let mut server = phone.clone();
+        server.merge(&pc);
+        phone.merge(&server);
+        assert_eq!(json(&server), json(&phone));
+        assert!(!phone.in_list("https://x/bleach") && phone.history.is_empty() && phone.progress.is_empty());
+        // put back later on the other one: it stays
+        phone.my_list.insert(0, card("bleach"));
+        phone.stamps.insert("l:https://x/bleach".into(), 400);
+        phone.history = vec![entry("naruto", 6, now() + 5)];
+        pc.merge(&phone);
+        assert!(pc.in_list("https://x/bleach") && pc.history.len() == 1);
+        let once = json(&pc);
+        pc.merge(&phone);
+        assert_eq!(once, json(&pc), "merging again changes nothing");
+    }
+
+    #[test]
+    fn private_sites_stay_home() {
+        let mut l = Library { my_list: vec![card("a"), card("adult")], history: vec![entry("adult", 1, 9)], ..Default::default() };
+        l.set_progress("https://x/adult/1", 9.0, 99.0, false);
+        l.stamp("l:", "https://x/adult");
+        l.note("status:https://x/adult", "plan".into());
+        l.note("groups", serde_json::json!({"g": ["https://x/adult", "https://x/a"]}));
+        assert!(!json(&Library { ..l.without(|s| s.contains("x/adult")) }).contains("adult"));
+        assert_eq!(l.without(|s| s.contains("x/adult")).my_list.len(), 1);
     }
 }

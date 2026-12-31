@@ -539,8 +539,8 @@ impl WakuApp {
                 Some(Ok(list)) if list.is_empty() => {
                     ui.label(
                         RichText::new(tr(
-                            "No results — try the English or romaji name",
-                            "ไม่พบ — ลองชื่ออังกฤษหรือโรมาจิ",
+                            "No results. Try the English or romaji title.",
+                            "ไม่พบผลลัพธ์ ลองใช้ชื่อภาษาอังกฤษหรือโรมาจิ",
                         ))
                         .color(MUTED),
                     );
@@ -583,8 +583,8 @@ impl WakuApp {
         }
         if bad_id {
             self.notify(tr(
-                "That is not an AniList id or link",
-                "ไม่ใช่ AniList ID หรือลิงก์",
+                "Enter a valid AniList ID or link",
+                "AniList ID หรือลิงก์ไม่ถูกต้อง",
             ));
         }
         if search {

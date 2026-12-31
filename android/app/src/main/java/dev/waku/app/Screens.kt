@@ -27,6 +27,8 @@ import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.verticalScroll
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.shape.CircleShape
@@ -45,6 +47,9 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -77,6 +82,7 @@ sealed interface Route {
     data object Tabs : Route
     data object Settings : Route
     data object Scene : Route
+    data object Profile : Route
     class Search(val query: String, val fallback: String? = null) : Route // not data: each visit starts fresh
     data class Detail(val card: JSONObject, val from: String? = null) : Route // from: the poster it opened from
     data class Play(val detail: JSONObject, val episodes: List<JSONObject>, val index: Int) : Route
@@ -84,7 +90,11 @@ sealed interface Route {
 
 /** My List and History (waku-core's library.json). */
 object Lib {
-    var json by mutableStateOf(JSONObject())
+    private var state by mutableStateOf(JSONObject())
+    var notes by mutableStateOf(JSONObject())
+    var json: JSONObject
+        get() = state
+        set(v) { state = v; notes = v.optJSONObject("notes") ?: JSONObject() }
     suspend fun refresh() { json = Core.obj("library") }
     val myList get() = json.optJSONArray("my_list").objects()
     val history get() = json.optJSONArray("history").objects()
@@ -122,8 +132,16 @@ fun WakuApp() {
     // every time the app is opened, also from the recent apps: is there a newer release? (quietly: offline is not an error here)
     val scope = rememberCoroutineScope()
     LifecycleEventEffect(Lifecycle.Event.ON_START) { scope.launch { runCatching { Updates.onOpen(context) } } }
+    // the other devices: when the app is opened or left, after the player, and every five minutes in between
+    LifecycleEventEffect(Lifecycle.Event.ON_STOP) { Me.syncLater() }
+    val playing = nav.stack.last() is Route.Play
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    LaunchedEffect(playing) {
+        if (!playing) lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) { while (true) { Me.syncLater(); delay(5 * 60_000) } }
+    }
     LaunchedEffect(Unit) {
-        runCatching { Lib.refresh() }
+        runCatching { Lib.refresh(); Notes.adopt(context) }
+        runCatching { Me.refresh() }
         runCatching { Prefs.refresh() }
         runCatching { if (Core.ask("updateRules") == true) clearCache() }
         // AniList can take seconds: have Browse and On Air ready before they are opened
@@ -144,6 +162,7 @@ fun WakuApp() {
                 Route.Tabs -> Tabs(nav)
                 Route.Settings -> SettingsScreen(nav)
                 Route.Scene -> SceneScreen(nav)
+                Route.Profile -> ProfileScreen(nav)
                 is Route.Search -> SearchScreen(nav, route)
                 is Route.Detail -> DetailScreen(nav, route.card, route.from)
                 is Route.Play -> PlayerScreen(nav, route)
@@ -153,13 +172,13 @@ fun WakuApp() {
     VerifyScreen()
 }
 
-private class TabInfo(val name: String, val about: String, val icon: ImageVector, val selected: ImageVector)
+private class TabInfo(val name: String, val icon: ImageVector, val selected: ImageVector)
 private val tabs = listOf(
-    TabInfo("หน้าแรก", "", Icons.Outlined.Home, Icons.Filled.Home),
-    TabInfo("สำรวจ", "หาเรื่องใหม่จากความนิยม แนว และปี", Icons.Outlined.Explore, Icons.Filled.Explore),
-    TabInfo("รายการ", "เรื่องที่คุณบันทึกไว้", Icons.Outlined.Bookmarks, Icons.Filled.Bookmarks),
-    TabInfo("ประวัติ", "แตะเพื่อดูต่อจากที่ค้างไว้", Icons.Outlined.History, Icons.Filled.History),
-    TabInfo("ตารางฉาย", "ตอนใหม่ใน 7 วันข้างหน้า ตามเวลาของเครื่อง", Icons.Outlined.CalendarMonth, Icons.Filled.CalendarMonth),
+    TabInfo("หน้าแรก", Icons.Outlined.Home, Icons.Filled.Home),
+    TabInfo("สำรวจ", Icons.Outlined.Explore, Icons.Filled.Explore),
+    TabInfo("รายการ", Icons.Outlined.Bookmarks, Icons.Filled.Bookmarks),
+    TabInfo("ประวัติ", Icons.Outlined.History, Icons.Filled.History),
+    TabInfo("ตารางฉาย", Icons.Outlined.CalendarMonth, Icons.Filled.CalendarMonth),
 )
 
 @Composable
@@ -185,15 +204,12 @@ private fun Tabs(nav: Nav) {
         }, label = "tab") { t ->
             holder.SaveableStateProvider(t) {
                 Column(Modifier.fillMaxSize()) {
-                    Row(Modifier.fillMaxWidth().padding(start = 20.dp, end = 8.dp, top = 8.dp, bottom = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-                        Column(Modifier.weight(1f)) {
-                            if (t == 0) Text("Waku", fontSize = 30.sp, lineHeight = 36.sp, fontWeight = FontWeight.Black, color = Accent)
-                            else {
-                                Text(tabs[t].name, fontSize = 28.sp, lineHeight = 36.sp, fontWeight = FontWeight.Bold)
-                                Text(tabs[t].about, color = Muted, fontSize = 13.sp)
-                            }
-                        }
-                        if (Incognito.on) IconButton({ nav.go(Route.Settings) }) { Icon(Icons.Outlined.VisibilityOff, "กำลังไม่บันทึกประวัติ แตะเพื่อเปลี่ยนในตั้งค่า", tint = Accent) }
+                    Row(Modifier.fillMaxWidth().padding(start = 16.dp, end = 8.dp, top = 8.dp, bottom = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Avatar(Modifier.size(44.dp).bounceClick { nav.go(Route.Profile) }.semantics { contentDescription = "โปรไฟล์"; role = Role.Button })
+                        val title = Modifier.weight(1f).padding(start = 14.dp)
+                        if (t == 0) Text("Waku", title, fontSize = 30.sp, lineHeight = 36.sp, fontWeight = FontWeight.Black, color = Accent)
+                        else Text(tabs[t].name, title, fontSize = 26.sp, lineHeight = 36.sp, fontWeight = FontWeight.Bold)
+                        if (Incognito.on) IconButton({ nav.go(Route.Settings) }) { Icon(Icons.Outlined.VisibilityOff, "หยุดบันทึกประวัติอยู่", tint = Accent) }
                         if (t != 0) IconButton({ nav.go(Route.Search("")) }) { Icon(Icons.Default.Search, "ค้นหา") }
                         IconButton({ nav.go(Route.Settings) }) { Icon(Icons.Outlined.Settings, "ตั้งค่า") }
                     }
@@ -219,7 +235,7 @@ private fun SearchPill(nav: Nav) {
     ) {
         Row(Modifier.padding(start = 18.dp, end = 6.dp), verticalAlignment = Alignment.CenterVertically) {
             Icon(Icons.Default.Search, null, tint = Muted)
-            Text("ชื่อไทย อังกฤษ หรือโรมาจิ", color = Muted, modifier = Modifier.weight(1f).padding(horizontal = 14.dp), maxLines = 1)
+            Text("ค้นหาอนิเมะ", color = Muted, modifier = Modifier.weight(1f).padding(horizontal = 14.dp), maxLines = 1)
             IconButton({ nav.go(Route.Scene) }) { Icon(Icons.Outlined.ImageSearch, "ค้นหาด้วยรูป", tint = Accent) }
         }
     }
@@ -241,12 +257,12 @@ private fun Home(nav: Nav) {
         item("search") { SearchPill(nav) }
         list.firstOrNull()?.let { s -> item("hero") { Hero(nav, s.getString("id")) } }
         if (Lib.history.isNotEmpty()) item("continue") {
-            Section("ดูต่อ", "กลับไปที่ตอนล่าสุดของคุณ") {
+            Section("ดูต่อ") {
                 items(Lib.history.take(15), key = { it.getJSONObject("card").getString("url") }) { h -> ContinueCard(nav, h, Modifier.animateItem()) }
             }
         }
         if (NewEps.fresh.isNotEmpty()) item("fresh") {
-            Section("ตอนใหม่ในรายการของคุณ", "เรื่องที่บันทึกไว้และเพิ่งมีตอนเพิ่ม") {
+            Section("ตอนใหม่ในรายการ") {
                 items(NewEps.fresh, key = { it.first.getString("url") }) { (c, ep) ->
                     val key = "fresh ${c.getString("url")}"
                     PosterCard(c.getString("title"), c.str("poster"), Modifier.width(card).animateItem(), "ตอน $ep ใหม่", key) { nav.open(c, key) }
@@ -257,7 +273,7 @@ private fun Home(nav: Nav) {
             val id = s.getString("id")
             val latest = load("latest $id") { Core.list("latest", "source" to id, "page" to 1) }
             val cards = latest.value?.getOrNull()
-            Section(s.getString("name"), if (latest.value?.isFailure == true) "เว็บนี้ไม่ตอบในตอนนี้" else "อัปเดตล่าสุดจากเว็บนี้") {
+            Section(s.getString("name"), if (latest.value?.isFailure == true) "เชื่อมต่อไม่ได้" else null) {
                 if (cards != null) itemsIndexed(cards) { i, c ->
                     val key = "$id $i ${c.getString("url")}"
                     PosterCard(c.getString("title"), c.str("poster"), Modifier.width(card).appear(i), c.str("badge"), key) { nav.open(c, key) }
@@ -283,17 +299,17 @@ private fun ContinueCard(nav: Nav, h: JSONObject, modifier: Modifier) {
         Poster(c.str("poster"), Modifier.width(72.dp).aspectRatio(0.7f).sharedPoster(key).clip(RoundedCornerShape(16.dp)))
         Column(Modifier.weight(1f).padding(start = 14.dp, end = 6.dp)) {
             Text(c.getString("title"), fontSize = 14.sp, lineHeight = 20.sp, fontWeight = FontWeight.Medium, maxLines = 2, overflow = TextOverflow.Ellipsis)
-            Text(h.optString("ep_label"), color = Accent, fontSize = 12.sp, modifier = Modifier.padding(top = 2.dp, bottom = 8.dp), maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text(h.epName("ep_label"), color = Accent, fontSize = 12.sp, modifier = Modifier.padding(top = 2.dp, bottom = 8.dp), maxLines = 1, overflow = TextOverflow.Ellipsis)
             LinearProgressIndicator({ seen ?: 0f }, Modifier.fillMaxWidth())
         }
     }
 }
 
 @Composable
-private fun Section(title: String, about: String, content: LazyListScope.() -> Unit) {
+private fun Section(title: String, about: String? = null, content: LazyListScope.() -> Unit) {
     Column(Modifier.padding(start = 20.dp, end = 20.dp, top = 28.dp, bottom = 12.dp)) {
         Text(title, fontSize = 20.sp, lineHeight = 26.sp, fontWeight = FontWeight.Bold)
-        Text(about, color = Muted, fontSize = 13.sp)
+        if (about != null) Text(about, color = Muted, fontSize = 13.sp)
     }
     LazyRow(contentPadding = PaddingValues(horizontal = 16.dp), horizontalArrangement = Arrangement.spacedBy(12.dp), content = content)
 }
@@ -336,7 +352,7 @@ private fun Hero(nav: Nav, source: String) {
                     Text(c.getString("title"), fontSize = 18.sp, lineHeight = 25.sp, fontWeight = FontWeight.Bold, maxLines = 3, overflow = TextOverflow.Ellipsis)
                     Row(Modifier.clip(CircleShape).background(Accent).padding(start = 10.dp, end = 16.dp, top = 7.dp, bottom = 7.dp), verticalAlignment = Alignment.CenterVertically) {
                         Icon(Icons.Default.PlayArrow, null, Modifier.size(20.dp), OnAccent)
-                        Text("ดูเรื่องนี้", color = OnAccent, fontSize = 13.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(start = 4.dp))
+                        Text("รับชม", color = OnAccent, fontSize = 13.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(start = 4.dp))
                     }
                 }
             }
@@ -385,7 +401,7 @@ private fun SearchScreen(nav: Nav, route: Route.Search) {
         Row(Modifier.padding(vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
             IconButton({ nav.back() }) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "กลับ") }
             SearchField(
-                text, "ชื่อไทย อังกฤษ หรือโรมาจิ", { text = it }, { query = text.trim(); if (query.isNotEmpty()) SearchHistory.add(context, query) },
+                text, "ค้นหาอนิเมะ", { text = it }, { query = text.trim(); if (query.isNotEmpty()) SearchHistory.add(context, query) },
                 Modifier.weight(1f).padding(end = 16.dp).focusRequester(focus),
             ) { nav.go(Route.Scene) }
         }
@@ -401,8 +417,8 @@ private fun SearchScreen(nav: Nav, route: Route.Search) {
                     ) {
                         Icon(Icons.Outlined.ImageSearch, null, Modifier.size(32.dp), Accent)
                         Column(Modifier.padding(start = 16.dp)) {
-                            Text("ไม่รู้ชื่อเรื่อง?", fontWeight = FontWeight.SemiBold)
-                            Text("ใช้ภาพแคปจากอนิเมะหาว่าเป็นเรื่องอะไร ตอนไหน", color = Muted, fontSize = 13.sp)
+                            Text("ค้นหาด้วยรูป", fontWeight = FontWeight.SemiBold)
+                            Text("หาชื่อเรื่องจากภาพในอนิเมะ", color = Muted, fontSize = 13.sp)
                         }
                     }
                 }
@@ -429,13 +445,13 @@ private fun SearchScreen(nav: Nav, route: Route.Search) {
         LaunchedEffect(found) { found.run() }
         if (found.busy) {
             LinearProgressIndicator(Modifier.fillMaxWidth())
-            Text(Verify.note ?: if (found.waiting.isEmpty()) "กำลังหาชื่ออื่นของเรื่องนี้…" else "ยังรอ ${found.waiting.joinToString(", ")}", color = Muted, fontSize = 12.sp, modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp))
+            Text(Verify.note ?: if (found.waiting.isEmpty()) "กำลังค้นหา…" else "กำลังค้นหาจาก ${found.waiting.joinToString(", ")}", color = Muted, fontSize = 12.sp, modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp))
         } else if (found.failed.isNotEmpty()) Row(Modifier.padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically) {
-            Text("ค้นไม่สำเร็จ: ${found.failed.joinToString(", ")}", color = Muted, fontSize = 12.sp, modifier = Modifier.weight(1f))
+            Text("ค้นหาไม่สำเร็จ: ${found.failed.joinToString(", ")}", color = Muted, fontSize = 12.sp, modifier = Modifier.weight(1f))
             TextButton({ Verify.retry(); searches.remove(query); attempt++ }) { Text("ลองใหม่") }
         }
-        found.other?.let { Text("ค้นด้วยชื่อ $it ด้วย", color = Muted, fontSize = 12.sp, modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp)) }
-        if (!found.busy && found.cards.isEmpty()) Empty(Icons.Outlined.SearchOff, "ไม่พบ \"$query\"", "ลองพิมพ์ชื่อให้สั้นลง ใช้ชื่ออังกฤษหรือโรมาจิ หรือค้นหาด้วยรูปแทน", "ค้นหาด้วยรูป") { nav.go(Route.Scene) }
+        found.other?.let { Text("รวมผลการค้นหาของ $it", color = Muted, fontSize = 12.sp, modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp)) }
+        if (!found.busy && found.cards.isEmpty()) Empty(Icons.Outlined.SearchOff, "ไม่พบผลลัพธ์สำหรับ \"$query\"", "ลองใช้คำที่สั้นลง หรือค้นหาด้วยชื่อภาษาอังกฤษ", "ค้นหาด้วยรูป") { nav.go(Route.Scene) }
         LazyVerticalGrid(grid, contentPadding = gridPad, horizontalArrangement = gap, verticalArrangement = gap) {
             items(found.cards, key = { it.getString("source") + it.getString("url") }) { c ->
                 val more = c.optJSONArray("also")?.length() ?: 0
@@ -517,7 +533,7 @@ private suspend fun discover(
 )
 
 private fun anilistError(e: Throwable) =
-    if (e.message?.contains("anilist", ignoreCase = true) == true) "AniList (แหล่งข้อมูลอนิเมะ) ตอบช้าหรือล่มอยู่ ลองใหม่อีกครั้ง" else e.message ?: ""
+    if (e.message?.contains("anilist", ignoreCase = true) == true) "เชื่อมต่อ AniList ไม่ได้ โปรดลองอีกครั้ง" else e.message ?: ""
 
 @Composable
 private fun <T> Chip(label: String, value: T, options: List<Pair<T, String>>, onPick: (T) -> Unit) {
@@ -547,9 +563,9 @@ private fun Browse(nav: Nav) {
     val genres = load("genres") { (Core.ask("genres") as JSONArray).strings() }.value?.getOrNull().orEmpty()
     fun any(all: String, list: List<Pair<String, String>>) = listOf("" to all) + list
 
-    SearchField(text, "กรองตามชื่อเรื่อง", { text = it; if (it.isEmpty()) search = "" }, { search = text.trim() }, Modifier.fillMaxWidth().padding(horizontal = 16.dp))
+    SearchField(text, "ชื่อเรื่อง", { text = it; if (it.isEmpty()) search = "" }, { search = text.trim() }, Modifier.fillMaxWidth().padding(horizontal = 16.dp))
     LazyRow(Modifier.padding(top = 8.dp), contentPadding = PaddingValues(horizontal = 16.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        item { Chip("เรียง", sort, listOf("TRENDING_DESC" to "มาแรง", "POPULARITY_DESC" to "ยอดนิยม", "SCORE_DESC" to "คะแนน", "START_DATE_DESC" to "ใหม่สุด", "FAVOURITES_DESC" to "คนชอบ")) { sort = it } }
+        item { Chip("เรียง", sort, listOf("TRENDING_DESC" to "มาแรง", "POPULARITY_DESC" to "ยอดนิยม", "SCORE_DESC" to "คะแนน", "START_DATE_DESC" to "ใหม่สุด", "FAVOURITES_DESC" to "ถูกใจมากสุด")) { sort = it } }
         item { Chip("แนว", genre, any("ทุกแนว", genres.map { it to it })) { genre = it } }
         item { Chip("รูปแบบ", format, any("ทุกรูปแบบ", listOf("TV" to "TV", "MOVIE" to "Movie", "OVA" to "OVA", "ONA" to "ONA", "SPECIAL" to "Special"))) { format = it } }
         item { Chip("ปี", year, listOf(0 to "ทุกปี") + (LocalDate.now().year + 1 downTo 1990).map { it to "$it" }) { year = it } }
@@ -590,26 +606,26 @@ private fun Browse(nav: Nav) {
 
 @Composable
 private fun MyList(nav: Nav) {
-    if (Lib.myList.isEmpty()) return Empty(Icons.Outlined.BookmarkAdd, "ยังไม่มีเรื่องในรายการ", "เปิดหน้าเรื่องที่ชอบแล้วกด \"บันทึก\" แอปจะแจ้งให้รู้เมื่อมีตอนใหม่", "หาเรื่องดู") { nav.go(Route.Search("")) }
+    if (Lib.myList.isEmpty()) return Empty(Icons.Outlined.BookmarkAdd, "ยังไม่มีรายการ", "บันทึกเรื่องที่สนใจเพื่อติดตามตอนใหม่", "ค้นหาอนิเมะ") { nav.go(Route.Search("")) }
     val context = LocalContext.current
     var filter by rememberSaveable { mutableStateOf("") }
     var picked by rememberSaveable { mutableStateOf<String?>(null) }
     var naming by remember { mutableStateOf<String?>(null) } // the group being renamed; "" = a new one
     var deleting by remember { mutableStateOf(false) }
-    val groups = Groups.names(context)
+    val groups = Groups.names()
     val group = picked?.takeIf { it in groups }
-    val inside = group?.let { Groups.urls(context, it) }
-    val shown = Lib.myList.filter { (filter == "" || ListStatus.get(context, it.getString("url")) == filter) && (inside == null || it.getString("url") in inside) }
+    val inside = group?.let { Groups.urls(it) }
+    val shown = Lib.myList.filter { (filter == "" || ListStatus.get(it.getString("url")) == filter) && (inside == null || it.getString("url") in inside) }
     Column {
         LazyRow(contentPadding = PaddingValues(horizontal = 16.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             items(listOf("" to "ทั้งหมด") + ListStatus.all) { (v, name) ->
-                val n = if (v == "") Lib.myList.size else Lib.myList.count { ListStatus.get(context, it.getString("url")) == v }
+                val n = if (v == "") Lib.myList.size else Lib.myList.count { ListStatus.get(it.getString("url")) == v }
                 FilterChip(filter == v, { filter = v }, { Text("$name $n") })
             }
         }
         LazyRow(contentPadding = PaddingValues(horizontal = 16.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             items(groups) { g ->
-                val urls = Groups.urls(context, g)
+                val urls = Groups.urls(g)
                 FilterChip(g == group, { picked = if (g == group) null else g }, { Text("$g ${Lib.myList.count { it.getString("url") in urls }}") }, leadingIcon = { Icon(Icons.Outlined.Folder, null, Modifier.size(18.dp)) })
             }
             item { AssistChip({ naming = "" }, { Text("สร้างกลุ่ม") }, leadingIcon = { Icon(Icons.Default.Add, null, Modifier.size(18.dp)) }) }
@@ -620,18 +636,18 @@ private fun MyList(nav: Nav) {
         }
         naming?.let { old ->
             GroupName(old, groups, { naming = null }) {
-                if (old == "") Groups.create(context, it) else Groups.rename(context, old, it)
+                if (old == "") Groups.create(it) else Groups.rename(old, it)
                 picked = it
             }
         }
         if (deleting && group != null) AlertDialog(
-            { deleting = false }, title = { Text("ลบกลุ่ม \"$group\"?") }, text = { Text("เรื่องในกลุ่มยังอยู่ในรายการของคุณ") },
-            confirmButton = { TextButton({ Groups.delete(context, group); deleting = false }) { Text("ลบกลุ่ม") } },
+            { deleting = false }, title = { Text("ลบกลุ่ม \"$group\"?") }, text = { Text("อนิเมะในกลุ่มจะยังอยู่ในรายการของคุณ") },
+            confirmButton = { TextButton({ Groups.delete(group); deleting = false }) { Text("ลบกลุ่ม") } },
             dismissButton = { TextButton({ deleting = false }) { Text("ยกเลิก") } },
         )
         if (shown.isEmpty()) {
-            if (group != null && filter == "") Empty(Icons.Outlined.Folder, "กลุ่มนี้ยังว่าง", "เปิดหน้าเรื่องที่บันทึกไว้ แล้วกด \"กลุ่ม\" เพื่อเพิ่มเข้ามา")
-            else Empty(Icons.Outlined.Bookmarks, "ไม่มีเรื่องที่ตรงกับที่เลือก", "เปลี่ยนสถานะและกลุ่มของเรื่องได้ในหน้าเรื่องนั้น")
+            if (group != null && filter == "") Empty(Icons.Outlined.Folder, "ยังไม่มีอนิเมะในกลุ่มนี้", "เพิ่มได้จากปุ่ม \"กลุ่ม\" ในหน้าอนิเมะ")
+            else Empty(Icons.Outlined.Bookmarks, "ไม่มีรายการที่ตรงกัน")
         }
         LazyVerticalGrid(grid, contentPadding = gridPad, horizontalArrangement = gap, verticalArrangement = gap) {
             items(shown, key = { it.getString("url") }) { c ->
@@ -667,18 +683,18 @@ private fun GroupPicker(url: String) {
     val context = LocalContext.current
     var open by remember { mutableStateOf(false) }
     var naming by remember { mutableStateOf(false) }
-    val groups = Groups.names(context)
-    val mine = groups.filter { url in Groups.urls(context, it) }
+    val groups = Groups.names()
+    val mine = groups.filter { url in Groups.urls(it) }
     FilterChip(
         mine.isNotEmpty(), { if (groups.isEmpty()) naming = true else open = true },
         { Text(when (mine.size) { 0 -> "กลุ่ม"; 1 -> mine[0]; else -> "${mine.size} กลุ่ม" }) }, leadingIcon = { Icon(Icons.Outlined.Folder, null, Modifier.size(18.dp)) },
     )
     if (open) AlertDialog(
-        { open = false }, title = { Text("อยู่ในกลุ่ม") },
+        { open = false }, title = { Text("เพิ่มไปยังกลุ่ม") },
         text = {
             Column(Modifier.verticalScroll(rememberScrollState())) {
                 groups.forEach { g ->
-                    Row(Modifier.fillMaxWidth().toggleable(g in mine, role = Role.Checkbox) { Groups.put(context, g, url, it) }.padding(vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Row(Modifier.fillMaxWidth().toggleable(g in mine, role = Role.Checkbox) { Groups.put(g, url, it) }.padding(vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
                         Checkbox(g in mine, null)
                         Text(g, Modifier.padding(start = 12.dp), fontSize = 16.sp)
                     }
@@ -688,7 +704,7 @@ private fun GroupPicker(url: String) {
         confirmButton = { TextButton({ open = false }) { Text("เสร็จ") } },
         dismissButton = { TextButton({ naming = true }) { Text("สร้างกลุ่ม") } },
     )
-    if (naming) GroupName("", groups, { naming = false }) { Groups.create(context, it); Groups.put(context, it, url, true) }
+    if (naming) GroupName("", groups, { naming = false }) { Groups.create(it); Groups.put(it, url, true) }
 }
 
 private val thai = Locale.forLanguageTag("th")
@@ -697,8 +713,8 @@ private fun JSONObject.time(k: String) = Instant.ofEpochSecond(optLong(k)).atZon
 @Composable
 private fun History(nav: Nav) {
     val scope = rememberCoroutineScope()
-    if (Lib.history.isEmpty()) return if (Incognito.on) Empty(Icons.Outlined.VisibilityOff, "กำลังไม่บันทึกประวัติ", "ปิดโหมดนี้ได้ในตั้งค่า", "เปิดตั้งค่า") { nav.go(Route.Settings) }
-        else Empty(Icons.Outlined.History, "ยังไม่มีประวัติการดู", "ตอนที่ดูแล้วจะมาอยู่ที่นี่ พร้อมจำจุดที่ดูค้างไว้", "หาเรื่องดู") { nav.go(Route.Search("")) }
+    if (Lib.history.isEmpty()) return if (Incognito.on) Empty(Icons.Outlined.VisibilityOff, "หยุดบันทึกประวัติอยู่", null, "ไปที่การตั้งค่า") { nav.go(Route.Settings) }
+        else Empty(Icons.Outlined.History, "ยังไม่มีประวัติการดู", null, "ค้นหาอนิเมะ") { nav.go(Route.Search("")) }
     val today = LocalDate.now()
     LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = 24.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Lib.history.groupBy { it.time("when").toLocalDate() }.forEach { (day, list) ->
@@ -717,7 +733,7 @@ private fun History(nav: Nav) {
                     Poster(c.str("poster"), Modifier.width(64.dp).aspectRatio(0.7f).sharedPoster(key).clip(RoundedCornerShape(16.dp)))
                     Column(Modifier.weight(1f).padding(start = 14.dp)) {
                         Text(c.getString("title"), fontSize = 15.sp, lineHeight = 21.sp, fontWeight = FontWeight.Medium, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                        Text("${h.optString("ep_label")} · ${if (h.optBoolean("dub")) "พากย์ไทย" else "ซับไทย"} · ${h.time("when").format(DateTimeFormatter.ofPattern("HH:mm"))}", color = Muted, fontSize = 12.sp)
+                        Text("${h.epName("ep_label")} · ${if (h.optBoolean("dub")) "พากย์ไทย" else "ซับไทย"} · ${h.time("when").format(DateTimeFormatter.ofPattern("HH:mm"))}", color = Muted, fontSize = 12.sp)
                         Lib.fraction(url)?.let { f -> LinearProgressIndicator({ f }, Modifier.fillMaxWidth().padding(top = 8.dp)) }
                     }
                     IconButton({ scope.launch { Lib.json = Core.obj("unwatch", "url" to url) } }) { Icon(Icons.Default.Close, "ลบออกจากประวัติ", tint = Muted) }
@@ -755,7 +771,7 @@ private fun OnAir(nav: Nav) {
         (slideInHorizontally(tween(340, easing = FastOutSlowInEasing)) { dir * it / 4 } + fadeIn(tween(240, 40))) togetherWith (slideOutHorizontally { -dir * it / 4 } + fadeOut(tween(120)))
     }, label = "day") { d ->
         val list = r.getOrThrow().filter { it.time("at").toLocalDate() == today.plusDays(d.toLong()) }
-        if (list.isEmpty()) return@AnimatedContent Empty(Icons.Outlined.EventBusy, "ไม่มีตอนใหม่ในวันนี้", "ลองดูวันอื่นจากแถบด้านบน")
+        if (list.isEmpty()) return@AnimatedContent Empty(Icons.Outlined.EventBusy, "ไม่มีตอนใหม่ในวันนี้")
         LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 24.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             items(list) { a ->
                 val aired = a.getLong("at") * 1000 < System.currentTimeMillis()
@@ -795,7 +811,7 @@ private fun SourcePicker(source: String, title: String, onPick: (JSONObject) -> 
         DropdownMenu(open, { open = false }) {
             val list = found?.getOrNull()
             when {
-                found == null -> DropdownMenuItem({ Text("กำลังหาในแหล่งอื่น…") }, {}, enabled = false)
+                found == null -> DropdownMenuItem({ Text("กำลังค้นหาแหล่งอื่น…") }, {}, enabled = false)
                 list.isNullOrEmpty() -> DropdownMenuItem({ Text("ไม่พบในแหล่งอื่น") }, {}, enabled = false)
                 else -> list.forEach { c ->
                     DropdownMenuItem({
@@ -865,7 +881,7 @@ private fun DetailScreen(nav: Nav, card: JSONObject, from: String?) {
         val entry = JSONObject(card.toString()).put("title", title).put("poster", poster ?: JSONObject.NULL)
         scope.launch {
             runCatching { Lib.json = Core.obj("mark", "urls" to JSONArray(eps.map { it.getString("url") }), "seen" to seen, "card" to entry, "ep" to last.takeIf { !Incognito.on }) }
-                .onFailure { if (it is CancellationException) throw it; Toast.makeText(context, "บันทึกไม่ได้ ลองใหม่อีกครั้ง", Toast.LENGTH_SHORT).show() }
+                .onFailure { if (it is CancellationException) throw it; Toast.makeText(context, "บันทึกไม่สำเร็จ โปรดลองอีกครั้ง", Toast.LENGTH_SHORT).show() }
         }
     }
 
@@ -898,7 +914,7 @@ private fun DetailScreen(nav: Nav, card: JSONObject, from: String?) {
         item {
             Button({ (resume ?: track.firstOrNull())?.let(::play) }, Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp).height(56.dp), enabled = track.isNotEmpty()) {
                 Icon(Icons.Default.PlayArrow, null)
-                Text(if (resume != null) (if (watched(resume)) "ดูอีกครั้ง " else "ดูต่อ ") + resume.getString("label") else "เริ่มดูตอนแรก", Modifier.padding(start = 8.dp), fontSize = 16.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text(if (resume != null) (if (watched(resume)) "ดูอีกครั้ง " else "ดูต่อ ") + resume.epName() else "เริ่มดู", Modifier.padding(start = 8.dp), fontSize = 16.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
         }
         item {
@@ -918,7 +934,7 @@ private fun DetailScreen(nav: Nav, card: JSONObject, from: String?) {
             Row(Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 4.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 SourcePicker(source, title) { nav.stack[nav.stack.lastIndex] = Route.Detail(it) }
                 if (Lib.has(url)) {
-                    Chip("สถานะ", ListStatus.get(context, url), ListStatus.all) { ListStatus.set(context, url, it) }
+                    Chip("สถานะ", ListStatus.get(url), ListStatus.all) { ListStatus.set(url, it) }
                     GroupPicker(url)
                 }
             }
@@ -926,7 +942,7 @@ private fun DetailScreen(nav: Nav, card: JSONObject, from: String?) {
         if (down) item {
             Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp).clip(MaterialTheme.shapes.medium).background(MaterialTheme.colorScheme.secondaryContainer).padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
                 Icon(Icons.Outlined.WarningAmber, null, tint = Accent)
-                Text("$source เพิ่งเล่นไม่ได้ แอปจะลองเว็บอื่นให้ก่อน หรือเลือกแหล่งเองด้านบน", Modifier.padding(start = 12.dp), fontSize = 13.sp, lineHeight = 19.sp)
+                Text("$source มีปัญหาในขณะนี้ ระบบจะเลือกแหล่งอื่นให้อัตโนมัติ", Modifier.padding(start = 12.dp), fontSize = 13.sp, lineHeight = 19.sp)
             }
         }
         val synopsis = d?.str("synopsis") ?: meta?.str("description")
@@ -966,7 +982,7 @@ private fun DetailScreen(nav: Nav, card: JSONObject, from: String?) {
             Row(Modifier.fillMaxWidth().padding(start = 20.dp, end = 12.dp, top = 12.dp), verticalAlignment = Alignment.CenterVertically) {
                 Text("ตอนทั้งหมด", fontSize = 20.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
                 if (shown.size > 8) TextButton({ scope.launch { list.animateScrollToItem(list.layoutInfo.totalItemsCount - 1) } }) {
-                    Text("ไปตอนล่าสุด")
+                    Text("ตอนล่าสุด")
                     Icon(Icons.Default.KeyboardArrowDown, null)
                 }
             }
@@ -989,19 +1005,19 @@ private fun DetailScreen(nav: Nav, card: JSONObject, from: String?) {
                         }
                     }
                     Column(Modifier.weight(1f).padding(start = 12.dp)) {
-                        Text(e.getString("label"), fontWeight = FontWeight.SemiBold, color = if (epUrl == last?.str("ep_url")) Accent else Color.Unspecified)
+                        Text(e.epName(), fontWeight = FontWeight.SemiBold, color = if (epUrl == last?.str("ep_url")) Accent else Color.Unspecified)
                         name?.let { Text(it, color = Muted, fontSize = 12.sp, maxLines = 2, overflow = TextOverflow.Ellipsis) }
                         val facts = listOfNotNull(info?.optInt("length")?.takeIf { it > 0 }?.let { "$it นาที" }, if (seen) "ดูจบแล้ว" else null)
                         if (facts.isNotEmpty()) Text(facts.joinToString(" · "), color = Muted, fontSize = 12.sp)
                     }
                     Box {
                         var menu by remember { mutableStateOf(false) }
-                        IconButton({ menu = true }) { Icon(Icons.Default.MoreVert, "ทำเครื่องหมาย ${e.getString("label")}", tint = Muted) }
+                        IconButton({ menu = true }) { Icon(Icons.Default.MoreVert, "ตัวเลือกของ ${e.epName()}", tint = Muted) }
                         DropdownMenu(menu, { menu = false }) {
                             val at = track.indexOf(e)
-                            DropdownMenuItem({ Text("ดูถึงตอนนี้แล้ว") }, { menu = false; mark(track.take(at + 1), true, e) })
-                            DropdownMenuItem({ Text(if (seen) "ยังไม่ได้ดูตอนนี้" else "ดูเฉพาะตอนนี้แล้ว") }, { menu = false; mark(listOf(e), !seen) })
-                            if (track.any(::watched)) DropdownMenuItem({ Text("ล้างเครื่องหมายทั้งเรื่อง") }, { menu = false; mark(track, false) })
+                            DropdownMenuItem({ Text("ทำเครื่องหมายว่าดูถึงตอนนี้") }, { menu = false; mark(track.take(at + 1), true, e) })
+                            DropdownMenuItem({ Text(if (seen) "ทำเครื่องหมายว่ายังไม่ได้ดู" else "ทำเครื่องหมายว่าดูแล้ว") }, { menu = false; mark(listOf(e), !seen) })
+                            if (track.any(::watched)) DropdownMenuItem({ Text("ล้างเครื่องหมายทั้งหมด") }, { menu = false; mark(track, false) })
                         }
                     }
                 }

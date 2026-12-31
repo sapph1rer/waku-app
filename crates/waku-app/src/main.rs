@@ -7,6 +7,7 @@
 
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod account;
 mod app;
 mod detail;
 mod dev;
@@ -22,6 +23,7 @@ mod update;
 mod download;
 mod i18n;
 mod images;
+mod library;
 mod metaui;
 mod onair;
 mod pages;

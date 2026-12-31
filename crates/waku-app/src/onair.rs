@@ -316,7 +316,7 @@ impl WakuApp {
             ui.add_space(8.0);
             let l = format!("{}  {}", icon::BOOKMARK_SIMPLE, tr("My shows", "เรื่องของฉัน"));
             if widgets::chip(ui, &l, self.sched_mine, None)
-                .on_hover_text(tr("Shows in My List or History", "เรื่องที่อยู่ในรายการหรือประวัติ"))
+                .on_hover_text(tr("My shows only", "เฉพาะเรื่องที่ติดตาม"))
                 .clicked()
             {
                 self.sched_mine = !self.sched_mine;
@@ -326,8 +326,8 @@ impl WakuApp {
             let tz = utc_offset();
             ui.label(
                 RichText::new(trf!(
-                    "{n} shows · times in your time zone ({tz})",
-                    "{n} เรื่อง · เวลาตามเครื่องของคุณ ({tz})"
+                    "{n} shows · {tz}",
+                    "{n} เรื่อง · {tz}"
                 ))
                 .size(12.5)
                 .color(DIM),
@@ -341,8 +341,8 @@ impl WakuApp {
                 widgets::loading(
                     ui,
                     tr(
-                        "Loading the schedule from AniList…",
-                        "กำลังโหลดตารางฉายจาก AniList…",
+                        "Loading schedule…",
+                        "กำลังโหลดตารางฉาย…",
                     ),
                 );
                 return;
@@ -367,8 +367,8 @@ impl WakuApp {
                 ui,
                 icon::CALENDAR_BLANK,
                 tr(
-                    "Nothing airs here with these filters",
-                    "ไม่มีเรื่องที่ฉายตามตัวกรองนี้",
+                    "No matching shows",
+                    "ไม่พบรายการที่ตรงกัน",
                 ),
             );
             return;
@@ -570,8 +570,8 @@ impl WakuApp {
             || resp
                 .on_hover_cursor(CursorIcon::PointingHand)
                 .on_hover_text(tr(
-                    "Search every source for this show",
-                    "ค้นหาเรื่องนี้จากทุกแหล่ง",
+                    "Search sources",
+                    "ค้นหาจากทุกแหล่ง",
                 ))
                 .clicked()
         {
