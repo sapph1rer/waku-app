@@ -83,9 +83,13 @@ sealed interface Route {
     data object Settings : Route
     data object Scene : Route
     data object Profile : Route
+    data object Devices : Route
+    data object Summary : Route
+    data object Friends : Route
+    data object Party : Route
     class Search(val query: String, val fallback: String? = null) : Route // not data: each visit starts fresh
     data class Detail(val card: JSONObject, val from: String? = null) : Route // from: the poster it opened from
-    data class Play(val detail: JSONObject, val episodes: List<JSONObject>, val index: Int) : Route
+    data class Play(val detail: JSONObject, val episodes: List<JSONObject>, val index: Int, val from: Long = -1) : Route // from: ms, -1 = where it was left
 }
 
 /** My List and History (waku-core's library.json). */
@@ -109,6 +113,7 @@ object Lib {
 private val season = Regex("(?i)[\\s:,-]*(season \\d+|\\d+(st|nd|rd|th) season)\\s*$")
 
 class Nav(val stack: MutableList<Route>) {
+    fun join(code: String) { Party.start(code); if (stack.last() != Route.Party) go(Route.Party) }
     fun go(r: Route) { stack.add(r) }
     fun back() { if (stack.size > 1) stack.removeAt(stack.lastIndex) }
     /** Looks a show up on the sites. Without its season: those words also fit every other show's second season. */
@@ -128,6 +133,12 @@ fun WakuApp() {
         if (card != null) nav.open(card) else Toast.makeText(context, "เปิดลิงก์นี้ไม่ได้", Toast.LENGTH_LONG).show()
         Share.pending = null
     }
+    // the watch party went to another show
+    LaunchedEffect(Party.pending) {
+        val act = Party.pending ?: return@LaunchedEffect
+        Party.route(act)?.let { r -> if (nav.stack.last() is Route.Play) nav.back(); nav.go(r) }
+        Party.pending = null // last: it ends this effect
+    }
     UpdateDialog()
     // every time the app is opened, also from the recent apps: is there a newer release? (quietly: offline is not an error here)
     val scope = rememberCoroutineScope()
@@ -139,6 +150,8 @@ fun WakuApp() {
     LaunchedEffect(playing) {
         if (!playing) lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) { while (true) { Me.syncLater(); delay(5 * 60_000) } }
     }
+    // friends: what they sent, while the app is open
+    LaunchedEffect(Me.json?.str("username")) { lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) { while (true) { Pals.poll(context); delay(60_000) } } }
     LaunchedEffect(Unit) {
         runCatching { Lib.refresh(); Notes.adopt(context) }
         runCatching { Me.refresh() }
@@ -163,6 +176,10 @@ fun WakuApp() {
                 Route.Settings -> SettingsScreen(nav)
                 Route.Scene -> SceneScreen(nav)
                 Route.Profile -> ProfileScreen(nav)
+                Route.Devices -> DevicesScreen(nav)
+                Route.Summary -> SummaryScreen(nav)
+                Route.Friends -> FriendsScreen(nav)
+                Route.Party -> PartyScreen(nav)
                 is Route.Search -> SearchScreen(nav, route)
                 is Route.Detail -> DetailScreen(nav, route.card, route.from)
                 is Route.Play -> PlayerScreen(nav, route)
@@ -205,11 +222,15 @@ private fun Tabs(nav: Nav) {
             holder.SaveableStateProvider(t) {
                 Column(Modifier.fillMaxSize()) {
                     Row(Modifier.fillMaxWidth().padding(start = 16.dp, end = 8.dp, top = 8.dp, bottom = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-                        Avatar(Modifier.size(44.dp).bounceClick { nav.go(Route.Profile) }.semantics { contentDescription = "โปรไฟล์"; role = Role.Button })
+                        Box {
+                            Avatar(Modifier.size(44.dp).bounceClick { nav.go(Route.Profile) }.semantics { contentDescription = "โปรไฟล์"; role = Role.Button })
+                            if (Pals.news > 0) Badge(Modifier.align(Alignment.TopEnd), containerColor = Accent, contentColor = OnAccent) { Text("${Pals.news}") }
+                        }
                         val title = Modifier.weight(1f).padding(start = 14.dp)
                         if (t == 0) Text("Waku", title, fontSize = 30.sp, lineHeight = 36.sp, fontWeight = FontWeight.Black, color = Accent)
                         else Text(tabs[t].name, title, fontSize = 26.sp, lineHeight = 36.sp, fontWeight = FontWeight.Bold)
                         if (Incognito.on) IconButton({ nav.go(Route.Settings) }) { Icon(Icons.Outlined.VisibilityOff, "หยุดบันทึกประวัติอยู่", tint = Accent) }
+                        if (t == 0) IconButton({ nav.go(Route.Party) }) { Icon(Icons.Outlined.Groups, "ดูด้วยกัน", tint = if (Party.room != null) Accent else LocalContentColor.current) }
                         if (t != 0) IconButton({ nav.go(Route.Search("")) }) { Icon(Icons.Default.Search, "ค้นหา") }
                         IconButton({ nav.go(Route.Settings) }) { Icon(Icons.Outlined.Settings, "ตั้งค่า") }
                     }
@@ -849,7 +870,7 @@ private fun DetailScreen(nav: Nav, card: JSONObject, from: String?) {
     val episodes = remember(d) { d?.getJSONArray("episodes").objects() }
     val title = d?.str("title") ?: card.getString("title")
     val meta = if (d == null) null else load("meta $url") { Core.obj("meta", "title" to title, "url" to url, "eps" to episodes.size) }.value?.getOrNull()?.takeIf { it.optBoolean("matched") }
-    LaunchedEffect(episodes) { if (episodes.isNotEmpty()) NewEps.seen(context, url, NewEps.latest(episodes)) }
+    LaunchedEffect(episodes) { if (episodes.isNotEmpty()) NewEps.seen(url, NewEps.latest(episodes)) }
     val last = Lib.history.firstOrNull { it.getJSONObject("card").getString("url") == url }
     var dub by rememberSaveable { mutableStateOf(last?.optBoolean("dub") ?: TrackPref.dub(context)) }
     var season by rememberSaveable { mutableIntStateOf(-1) }
@@ -926,7 +947,9 @@ private fun DetailScreen(nav: Nav, card: JSONObject, from: String?) {
                 }
                 val sources = load("sources ${Prefs.adult}") { Core.list("sources") }.value?.getOrNull()
                 if (sources?.any { it.getString("id") == source && !it.getBoolean("adult") } == true) {
-                    Action(Icons.Outlined.Share, "แชร์", false, Modifier.weight(1f)) { Share.send(context, source, url, title) }
+                    var share by remember { mutableStateOf(false) }
+                    Action(Icons.Outlined.Share, "แชร์", false, Modifier.weight(1f)) { if (Pals.of("friends").isEmpty()) Share.send(context, source, url, title) else share = true }
+                    if (share) SendDialog("แชร์", JSONObject().put("k", "anime").put("link", Share.link(source, url, title)).put("title", title), "แอปอื่น" to { Share.send(context, source, url, title) }) { share = false }
                 }
             }
         }

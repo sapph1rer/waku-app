@@ -106,6 +106,8 @@ pub struct Settings {
     pub auto_update_sources: bool,
     /// Resume episodes from where they were left.
     pub resume: bool,
+    /// friends see what is being watched
+    pub share_watching: bool,
     /// keep nothing about what is watched or searched
     pub incognito: bool,
     /// Latest searches, newest first (shown as shortcuts on the Search page).
@@ -152,6 +154,7 @@ impl Default for Settings {
             adult_sources: false,
             auto_update_sources: true,
             resume: true,
+            share_watching: false,
             incognito: false,
             recent_searches: Vec::new(),
         }
@@ -206,6 +209,11 @@ pub struct Library {
     pub notes: BTreeMap<String, Note>,
     /// what the account's server has of this (see `account.rs`)
     pub sync: SyncState,
+    /// this device's name in the watch time it counts (see `stats.rs`)
+    pub device: String,
+    /// where the counting is: episode, position, when
+    #[serde(skip)]
+    pub(crate) counting: Option<(String, f64, u64)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -301,8 +309,18 @@ impl Library {
 
     /// Remember the position of an episode (saved by the caller with `save`, it changes often).
     pub fn set_progress(&mut self, ep_url: &str, pos: f64, dur: f64, ended: bool) {
-        let pos = if ended || (dur > 0.0 && dur - pos < 30.0) { dur } else { pos };
-        self.progress.insert(ep_url.to_string(), Progress { pos, dur, when: now() });
+        self.set_progress_at(ep_url, pos, dur, ended, now());
+    }
+
+    pub(crate) fn set_progress_at(&mut self, ep_url: &str, pos: f64, dur: f64, ended: bool, t: u64) {
+        let done = |l: &Self| l.fraction(ep_url).is_some_and(|f| f >= 0.9);
+        let before = done(self);
+        self.put_progress(ep_url, if ended || (dur > 0.0 && dur - pos < 30.0) { dur } else { pos }, dur, t);
+        self.count(ep_url, pos, !before && done(self), t);
+    }
+
+    fn put_progress(&mut self, ep_url: &str, pos: f64, dur: f64, when: u64) {
+        self.progress.insert(ep_url.to_string(), Progress { pos, dur, when });
         if let Some(h) = self.history.iter_mut().find(|h| h.ep_url == ep_url) {
             h.pos = pos;
             h.dur = dur;
@@ -332,6 +350,43 @@ impl Library {
     /// Set a note; `Null` removes it on every device. Saved by the caller.
     pub fn note(&mut self, key: &str, value: serde_json::Value) {
         self.notes.insert(key.into(), Note { value, when: now() });
+    }
+
+    /// Settings that follow the user to other devices: notes `set:<name>`. What only fits one device (sound, window,
+    /// notifications) and the 18+ switch stay where they were set.
+    const SHARED: [&str; 11] =
+        ["language", "title_lang", "fetch_meta", "auto_skip", "autoplay_next", "auto_failover", "resume", "audio_langs", "sub_langs", "sub_scale", "share_watching"];
+
+    /// Notes the settings changed on this device since the last time.
+    pub fn note_settings(&mut self, s: &Settings) {
+        let (now_set, default) = (serde_json::json!(s), serde_json::json!(Settings::default()));
+        for k in Self::SHARED {
+            let key = format!("set:{k}");
+            match self.notes.get(&key) {
+                Some(n) if n.value == now_set[k] => {}
+                Some(_) => self.note(&key, now_set[k].clone()),
+                // first time: whatever the account already has goes first, and a choice goes before a default
+                None => drop(self.notes.insert(key, Note { value: now_set[k].clone(), when: (now_set[k] != default[k]) as u64 })),
+            }
+        }
+    }
+
+    /// Takes over what another device set. True when something changed.
+    pub fn apply_settings(&self, s: &mut Settings) -> bool {
+        let old = serde_json::json!(s);
+        let mut v = old.clone();
+        for k in Self::SHARED {
+            if let Some(n) = self.notes.get(&format!("set:{k}")) {
+                v[k] = n.value.clone();
+            }
+        }
+        match serde_json::from_value(v.clone()) {
+            Ok(new) if v != old => {
+                *s = new;
+                true
+            }
+            _ => false,
+        }
     }
 
     /// Where a My List show stands (watching, plan, done, hold); until one is picked it follows History.
@@ -380,7 +435,7 @@ impl Library {
         if seen {
             for u in ep_urls {
                 let dur = self.progress.get(u).map(|p| p.dur).filter(|d| *d > 0.0).unwrap_or(24.0 * 60.0); // not known yet: a usual one
-                self.set_progress(u, dur, dur, true);
+                self.put_progress(u, dur, dur, now());
             }
         } else {
             for u in ep_urls.iter().filter(|u| self.progress.contains_key(*u)).cloned().collect::<Vec<_>>() {
@@ -471,8 +526,10 @@ impl Library {
         }
         self.my_list = list.into_iter().map(|x| x.1).collect();
 
+        // at the same second the one that says more: what came back from the server is without the 18+ shows
+        let rank = |n: &Note| (n.when, n.value.to_string().len(), n.value.to_string());
         for (k, n) in &other.notes {
-            if self.notes.get(k).is_none_or(|m| m.when <= n.when) {
+            if self.notes.get(k).is_none_or(|m| m.when < n.when || m.when == n.when && rank(m) < rank(n)) {
                 self.notes.insert(k.clone(), n.clone());
             }
         }
@@ -514,12 +571,16 @@ impl Library {
     pub fn without(&self, theirs: impl Fn(&str) -> bool) -> Library {
         let mut l = self.clone();
         l.sync = SyncState::default();
+        l.device.clear();
         l.my_list.retain(|c| !theirs(&c.source) && !theirs(&c.url));
         l.history.retain(|h| !theirs(&h.card.source) && !theirs(&h.card.url) && !theirs(&h.ep_url));
         l.progress.retain(|k, _| !theirs(k));
         l.stamps.retain(|k, _| !theirs(k));
         l.notes.retain(|k, _| !theirs(k));
         for n in l.notes.values_mut() {
+            if let Some(o) = n.value.as_object_mut() {
+                o.retain(|k, _| !theirs(k));
+            }
             for urls in n.value.as_object_mut().into_iter().flat_map(|o| o.values_mut()).filter_map(|v| v.as_array_mut()) {
                 urls.retain(|u| !u.as_str().is_some_and(&theirs));
             }
@@ -597,6 +658,26 @@ mod tests {
         assert_eq!(l.status(&l.history[0].card.url.clone()), "watching");
         l.note(&format!("status:{}", l.history[0].card.url), "done".into());
         assert_eq!(l.status(&l.history[0].card.url.clone()), "done");
+    }
+
+    #[test]
+    fn settings_follow() {
+        let (mut pc, mut phone) = (Library::default(), Library::default());
+        let (mut a, mut b) = (Settings { auto_skip: false, language: "th".into(), volume: 40.0, ..Default::default() }, Settings::default());
+        pc.note_settings(&a);
+        phone.note_settings(&b);
+        phone.merge(&pc.clone());
+        assert!(phone.apply_settings(&mut b) && !phone.apply_settings(&mut b));
+        assert_eq!((b.auto_skip, b.language.as_str(), b.volume), (false, "th", 100.0), "a choice beats a default; the volume stays");
+        b.auto_skip = true;
+        b.adult_sources = true;
+        phone.note_settings(&b);
+        pc.merge(&phone.clone());
+        pc.apply_settings(&mut a);
+        assert_eq!((a.auto_skip, a.adult_sources), (true, false));
+        // nonsense from elsewhere changes nothing
+        pc.note("set:auto_skip", "maybe".into());
+        assert!(!pc.apply_settings(&mut a) && a.auto_skip);
     }
 
     #[test]

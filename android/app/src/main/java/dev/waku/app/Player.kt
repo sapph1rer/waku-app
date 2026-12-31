@@ -30,6 +30,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material.icons.outlined.Bedtime
+import androidx.compose.material.icons.outlined.Groups
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -85,7 +86,7 @@ fun PlayerScreen(nav: Nav, route: Route.Play) {
     var controls by remember { mutableStateOf(true) }
     var menus by remember { mutableIntStateOf(0) } // an open menu keeps the bar it hangs from
     var skip by remember { mutableStateOf<JSONObject?>(null) }
-    var position by remember { mutableLongStateOf(-1) } // where to go on with the same episode
+    var position by remember { mutableLongStateOf(route.from) } // where to go on with the same episode
 
     var playing by remember { mutableStateOf(false) }
     var buffering by remember { mutableStateOf(false) }
@@ -96,6 +97,7 @@ fun PlayerScreen(nav: Nav, route: Route.Play) {
     val engine = remember { Engine(context) }
     val player = engine.player
     var info by remember { mutableStateOf(false) }
+    var together by remember { mutableStateOf(false) } // the watch party's panel
     var sleep by remember { mutableIntStateOf(0) } // sleep timer: minutes, or SLEEP_EPISODE
     var slept by remember { mutableStateOf(false) } // it ran out while an episode was opening
 
@@ -316,6 +318,34 @@ fun PlayerScreen(nav: Nav, route: Route.Play) {
         }
     } }
     LaunchedEffect(Unit) { while (true) { delay(5000); if (player.isPlaying) save() } }
+    // friends see what is on, when the user wants that
+    var told by remember { mutableStateOf(false) }
+    val telling = playing && status == null && Me.json != null && Prefs.json.optBoolean("share_watching") && !Incognito.on
+    LaunchedEffect(telling, index) {
+        if (telling) {
+            delay(15_000) // not what is only skipped over
+            while (true) { Pals.tell(detail, route.episodes[index]); told = true; delay(10 * 60_000) }
+        } else if (told) { delay(60_000); Pals.tell(); told = false }
+    }
+    DisposableEffect(Unit) { onDispose { if (told) Pals.tell() } }
+    // the watch party sees this player and moves it
+    DisposableEffect(Unit) {
+        val seat = object : Party.Seat {
+            override fun now() = Party.item(detail, route.episodes[index]).put("pos", if (status == null) player.currentPosition / 1000.0 else maxOf(position, 0) / 1000.0)
+                .put("paused", !player.playWhenReady).put("loaded", status == null)
+            override fun seek(to: Double) { if (status == null) player.seekTo((to * 1000).toLong().coerceIn(0, player.duration.coerceAtLeast(0))) }
+            override fun pause(on: Boolean) { player.playWhenReady = !on }
+            override fun rate(x: Float) { if (kotlin.math.abs(player.playbackParameters.speed - x) > 0.015f) player.setPlaybackSpeed(x) }
+            override fun open(series: String, ep: String, pos: Double): Boolean {
+                val i = route.episodes.indexOfFirst { it.getString("url") == ep }
+                if (series != detail.getString("url") || i < 0) return false
+                if (i == index) seek(pos) else { go(i); position = (pos * 1000).toLong() }
+                return true
+            }
+        }
+        Party.seat = seat
+        onDispose { if (Party.seat === seat) Party.seat = null }
+    }
     LaunchedEffect(Unit) {
         while (true) {
             playing = player.playWhenReady
@@ -361,7 +391,7 @@ fun PlayerScreen(nav: Nav, route: Route.Play) {
             onTap = { controls = !controls }, onSwipe = { controls = false }, onJump = ::jump, onPause = ::pause,
             time = { if (status == null) Triple(player.currentPosition, player.bufferedPosition, player.duration.coerceAtLeast(0)) else Triple(0L, 0L, 0L) },
             onSeek = { player.seekTo(it); time = time.copy(first = it) },
-            onFast = { player.setPlaybackSpeed(if (it) 2f else 1f) },
+            onFast = { if (Party.room == null) player.setPlaybackSpeed(if (it) 2f else 1f) },
         )
 
         val bars = (controls || status != null || menus > 0) && !Pip.inPip
@@ -404,6 +434,7 @@ fun PlayerScreen(nav: Nav, route: Route.Play) {
                     Text(detail.getString("title"), color = Color.White, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     Text(listOfNotNull(episode.epName(), server?.str("source"), server?.str("server")).joinToString(" · "), color = Muted, fontSize = 12.sp)
                 }
+                IconButton({ together = true; controls = false }) { Icon(Icons.Outlined.Groups, "ดูด้วยกัน", tint = if (Party.room != null) Accent else Color.White) }
                 IconButton({ activity.enterPictureInPictureMode(pipParams()) }) { Icon(Icons.Default.PictureInPictureAlt, "ภาพซ้อนภาพ") }
                 Menu(Icons.Default.Dns, "เซิร์ฟเวอร์", { menus += it }, servers.map { it.getString("server") to { retry(it, null) } } + ("ข้อมูลการเล่น" to { info = true }))
                 Menu(if (sleep == 0) Icons.Outlined.Bedtime else Icons.Default.Bedtime, "ตั้งเวลาปิด", { menus += it }, SLEEP.map { (m, name) ->
@@ -425,6 +456,7 @@ fun PlayerScreen(nav: Nav, route: Route.Play) {
             )
         }
 
+        PartyPanel(together && !Pip.inPip) { together = false }
         if (info) InfoDialog(engine, ::report) { info = false }
 
         AnimatedVisibility(

@@ -5965,21 +5965,17 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "waku-app"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "aes",
- "aes-gcm",
  "anyhow",
  "arboard",
- "base64 0.22.1",
  "cbc",
  "chrono",
  "eframe",
  "egui",
  "egui-phosphor",
- "getrandom 0.2.17",
  "image",
- "pbkdf2",
  "reqwest",
  "rfd",
  "rmp-core",
@@ -6006,9 +6002,13 @@ dependencies = [
 name = "waku-core"
 version = "0.1.0"
 dependencies = [
+ "aes-gcm",
  "anyhow",
+ "base64 0.22.1",
  "dirs 6.0.0",
  "flate2",
+ "getrandom 0.2.17",
+ "pbkdf2",
  "regex",
  "reqwest",
  "scraper",

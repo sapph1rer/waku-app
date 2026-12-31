@@ -326,6 +326,18 @@ impl WakuApp {
                     ui.add_space(18.0);
                 }
 
+                self.find_fresh();
+                let fresh = self.fresh_shown();
+                if !fresh.is_empty() {
+                    section_title(ui, tr("New Episodes in My List", "ตอนใหม่ในรายการ"));
+                    let mut open = None;
+                    card_row(ui, "fresh", &fresh, |ui, (c, n)| self.draw_card(ui, c, &trf!("Episode {n}", "ตอนที่ {n}"), &mut open));
+                    if let Some(a) = open {
+                        self.apply_card_act(a);
+                    }
+                    ui.add_space(18.0);
+                }
+
                 let ids: Vec<String> = self
                     .mgr
                     .sources()
@@ -468,6 +480,17 @@ impl WakuApp {
         let focus = std::mem::take(&mut self.search_focus);
         let bar = widgets::search_bar(ui, &mut self.search_box, tr("Search anime", "ค้นหาอนิเมะ"), focus);
         let now = ui.input(|i| i.time);
+        // a link someone shared from Waku, pasted as it came
+        if (bar.changed || bar.submitted)
+            && let Some(link) = waku_core::share::find(&self.search_box)
+        {
+            match waku_core::share::card(&self.mgr, link) {
+                Some(c) => self.open(&c),
+                None => self.notify(tr("This link cannot be opened", "ไม่สามารถเปิดลิงก์นี้ได้")),
+            }
+            self.search_box.clear();
+            return;
+        }
         if bar.submitted {
             let q = self.search_box.clone();
             self.remember_search(&q);
@@ -736,6 +759,9 @@ impl WakuApp {
         group(ui, tr("Updates", "อัปเดต"), |ui| self.updates_section(ui));
 
         group(ui, tr("Other", "อื่น ๆ"), |ui| {
+            if widgets::action(ui, icon::BUG, tr("Report a problem", "รายงานปัญหา"), "", TEXT) {
+                self.write_report(&[], "");
+            }
             if widgets::action(ui, icon::FOLDER_OPEN, tr("Data folder", "โฟลเดอร์ข้อมูล"), "", TEXT) {
                 open_path(&waku_core::profile::config_dir());
             }

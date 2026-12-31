@@ -9,6 +9,8 @@ use serde_json::{Value, json};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use waku_core::account::{self, Account};
 use waku_core::http::{Browser, Sniffed};
+use waku_core::party::{Act, Now, Room, Wire};
+use waku_core::{relay, share};
 use waku_core::meta::{self, MetaStore, anilist, aniskip};
 use waku_core::store::{Library, Settings};
 use waku_core::{AnimeCard, AnimeDetail, Episode, SourceManager, Stream, StreamRank};
@@ -87,6 +89,19 @@ static MANAGER: RwLock<Option<Arc<SourceManager>>> = RwLock::new(None);
 static LIBRARY: OnceLock<Mutex<Library>> = OnceLock::new();
 static METAS: OnceLock<Mutex<MetaStore>> = OnceLock::new();
 
+/// The watch party this phone is in, and what its members said since the last look.
+static PARTY: Mutex<Option<(Room, relay::Relay, std::sync::mpsc::Receiver<Wire>)>> = Mutex::new(None);
+
+fn party() -> std::sync::MutexGuard<'static, Option<(Room, relay::Relay, std::sync::mpsc::Receiver<Wire>)>> {
+    PARTY.lock().unwrap_or_else(|e| e.into_inner())
+}
+fn party_leave() {
+    if let Some((room, relay, _)) = party().take() {
+        relay.send(Wire::Bye { name: room.name });
+        relay.close();
+    }
+}
+
 fn mgr() -> Result<Arc<SourceManager>> {
     MANAGER.read().unwrap().clone().context("not initialised")
 }
@@ -140,7 +155,7 @@ fn account_json() -> Value {
     let Some(a) = Account::load() else { return Value::Null };
     let sync = library().sync.clone();
     json!({
-        "username": a.username, "name": a.name, "avatar": a.avatar, "created": a.created,
+        "username": a.username, "name": a.name, "avatar": a.avatar, "created": a.created, "recovery": a.recovery,
         "picture": (a.avatar > 0).then(account::avatar_path),
         "synced": if sync.user == a.username { sync.when } else { 0 },
     })
@@ -375,12 +390,15 @@ fn dispatch(op: &str, a: &Value) -> Result<Value> {
         }
         "account" => account_json(),
         "signUp" => {
-            Account::sign_up(&str_of(a, "username"), &str_of(a, "password")).map_err(readable)?;
-            account_json()
+            json!(Account::sign_up(&str_of(a, "username"), &str_of(a, "password")).map_err(readable)?)
         }
+        "recover" => json!(Account::recover(&str_of(a, "username"), &str_of(a, "code"), &str_of(a, "password")).map_err(readable)?),
+        "newRecovery" => json!(with_account(|me| me.new_recovery(&str_of(a, "password")))?),
+        "devices" => json!(with_account(Account::devices)?),
+        "signOutDevice" => json!(with_account(|me| me.sign_out_device(a["id"].as_str()))?),
         "signIn" => {
             Account::sign_in(&str_of(a, "username"), &str_of(a, "password")).map_err(readable)?;
-            account_json()
+            Value::Null
         }
         "signOut" => {
             if let Some(me) = Account::load() {
@@ -405,12 +423,86 @@ fn dispatch(op: &str, a: &Value) -> Result<Value> {
             with_account(|me| me.delete(&str_of(a, "password")))?;
             Value::Null
         }
+        "friends" => json!(with_account(Account::friends)?),
+        "addFriend" => json!(with_account(|me| me.add_friend(&str_of(a, "username")))?),
+        "removeFriend" => json!(with_account(|me| me.remove_friend(&str_of(a, "username")))?),
+        "removeLetter" => json!(with_account(|me| me.remove_letter(arg(a, "id")?))?),
+        "sendTo" => {
+            let body = arg(a, "body")?;
+            with_account(|me| me.send_to(&str_of(a, "username"), &body))?;
+            Value::Null
+        }
+        "pictureOf" => json!(with_account(|me| me.picture_of(&str_of(a, "username"), arg(a, "avatar")?))?),
+        // `url` null: stopped watching
+        "watching" => {
+            let (m, s) = (mgr()?, |k: &str| str_of(a, k));
+            let (source, url, title, ep) = (s("source"), s("url"), s("title"), s("ep"));
+            let on = Settings::load().share_watching && !url.is_empty();
+            with_account(|me| me.tell_watching(&m, on.then_some((source.as_str(), url.as_str(), title.as_str(), ep.as_str()))))?;
+            Value::Null
+        }
+        // `code` null: a new room
+        "partyStart" => {
+            let code = match arg::<Option<String>>(a, "code")? {
+                Some(c) => relay::normalize(&c).context("รหัสห้องต้องมี 8 ตัวอักษร")?,
+                None => relay::new_code(),
+            };
+            party_leave();
+            let (tx, rx) = std::sync::mpsc::channel();
+            let r = relay::start(&Settings::load().party_server, &code, true, Arc::new(move |w| drop(tx.send(w))));
+            *party() = Some((Room::new(&str_of(a, "name"), a["code"].is_null(), true, true), r, rx));
+            Value::Null
+        }
+        "partyLeave" => {
+            party_leave();
+            Value::Null
+        }
+        // several times a second: `now` is what the player shows (null: nothing), `say` a line for the chat,
+        // `rejoin` goes to what the room is on; answers what the player has to do and how the room looks
+        "party" => {
+            let m = mgr()?;
+            // neither tells about 18+ shows nor opens a page outside the sources' own sites
+            let allowed = |i: &waku_core::party::Item| share::link(&m, &i.source, &i.series_url, "").is_some_and(|l| share::card(&m, &l).is_some());
+            let now = arg::<Option<Now>>(a, "now")?.filter(|n| allowed(&n.item));
+            let mut p = party();
+            let Some((room, relay, rx)) = p.as_mut() else { return Ok(Value::Null) };
+            let mut acts = Vec::new();
+            while let Ok(w) = rx.try_recv() {
+                acts.extend(room.on_wire(w, now.as_ref()));
+            }
+            acts.extend(room.tick(now.as_ref()));
+            if a["rejoin"] == true {
+                acts.extend(room.rejoin());
+            }
+            room.say(&str_of(a, "say"));
+            for act in &mut acts {
+                if let Act::Open { item, .. } = act
+                    && !allowed(item)
+                {
+                    *act = room.about(&item.title.clone(), "", "เปิดบนอุปกรณ์นี้ไม่ได้");
+                }
+            }
+            room.take_out().into_iter().for_each(|w| relay.send(w));
+            let on = room.on.as_ref().filter(|i| allowed(i)).map(|i| i.title.as_str());
+            json!({
+                "acts": acts, "code": relay.code, "members": room.members, "gap": room.gap(now.as_ref()), "on": on, "said": room.said,
+                "chat": (a["seen"] != room.said).then_some(&room.chat),
+            })
+        }
         "sync" => {
             let m = mgr()?;
-            let copy = library().clone(); // the library stays free while the network is slow
+            let copy = library().for_sync(&Settings::load()); // the library stays free while the network is slow
             let done = account::sync(&copy, |s| m.is_private(s)).map_err(readable)?;
-            library().synced(done);
+            library().synced(done, &mut Settings::load());
             library_json()?
+        }
+        // a month, or without one the year (and which month it is now)
+        "summary" => {
+            let m = mgr()?;
+            let adult_on = Settings::load().adult_sources;
+            let (year, month) = waku_core::stats::this_month();
+            let s = library().summary(arg::<Option<i64>>(a, "year")?.unwrap_or(year), arg(a, "month")?, |s| !adult_on && m.is_private(s));
+            json!({"summary": s, "year": year, "month": month})
         }
         "resume" => json!(library().resume_point(&str_of(a, "url"))),
         "unwatch" => {
@@ -475,6 +567,9 @@ fn dispatch(op: &str, a: &Value) -> Result<Value> {
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_dev_waku_app_Core_init(mut env: JNIEnv, _: JClass, dir: JString, browser: JObject) {
     let Ok(dir) = env.get_string(&dir).map(String::from) else { return };
+    if let Some(s) = std::env::var("WAKU_UTC_OFFSET").ok().and_then(|s| s.parse().ok()) {
+        waku_core::stats::UTC_OFFSET.store(s, std::sync::atomic::Ordering::Relaxed);
+    }
     // SAFETY: called once from Application.onCreate, before any of our threads exist
     unsafe {
         std::env::set_var("XDG_CONFIG_HOME", format!("{dir}/config"));

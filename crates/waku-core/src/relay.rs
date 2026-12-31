@@ -11,7 +11,7 @@
 //!   (play / pause / seek / episode / chat), a burst is merged (only the newest position goes out), at most
 //!   one message a second, and the host's position check is every 2 minutes instead of every 3 s.
 
-use crate::app::Msg;
+use crate::http::note;
 use crate::party::Wire;
 use aes_gcm::aead::{Aead, KeyInit};
 use aes_gcm::{Aes256Gcm, Nonce};
@@ -19,9 +19,9 @@ use base64::Engine;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::io::BufRead;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
-use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 pub const DEFAULT_SERVER: &str = "https://ntfy.sh";
@@ -32,7 +32,7 @@ pub fn now_ms() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
 }
 
-fn random<const N: usize>() -> [u8; N] {
+pub fn random<const N: usize>() -> [u8; N] {
     let mut b = [0u8; N];
     getrandom::getrandom(&mut b).expect("system random numbers");
     b
@@ -168,20 +168,21 @@ fn client(read_timeout: Option<Duration>) -> reqwest::blocking::Client {
         .expect("http client")
 }
 
-/// Open a room (`code`) on `server`: messages for this app come back as `Msg::Party`.
-pub fn start(server: &str, code: &str, tx: Sender<Msg>, ctx: egui::Context) -> Relay {
+/// Who takes the messages for this app; called from the relay's own threads.
+pub type Hear = Arc<dyn Fn(Wire) + Send + Sync>;
+
+/// Open a room (`code`) on `server` (empty: the usual one). `th`: notices in Thai.
+pub fn start(server: &str, code: &str, th: bool, hear: Hear) -> Relay {
     let (key, topic) = derive(code);
     let me = u64::from_le_bytes(random());
     let stop = Arc::new(AtomicBool::new(false));
-    let server = server.trim_end_matches('/').to_string();
+    let server = Some(server.trim().trim_end_matches('/')).filter(|s| !s.is_empty()).unwrap_or(DEFAULT_SERVER);
     let url = format!("{server}/{topic}");
     let (out_tx, out_rx) = channel::<Wire>();
-    let seq = Arc::new(AtomicU64::new(0));
-    let errors: Arc<Mutex<Option<Instant>>> = Arc::default();
 
     // receive: a long-lived JSON stream; ntfy sends a keepalive every ~45 s, so 100 s of silence = dead link
     {
-        let (url, stop, tx, ctx) = (url.clone(), stop.clone(), tx.clone(), ctx.clone());
+        let (url, stop, hear) = (url.clone(), stop.clone(), hear.clone());
         std::thread::Builder::new()
             .name("party-recv".into())
             .spawn(move || {
@@ -210,35 +211,31 @@ pub fn start(server: &str, code: &str, tx: Sender<Msg>, ctx: egui::Context) -> R
                                     since = Some(id.to_string());
                                 }
                                 let Some(e) = v["message"].as_str().and_then(|m| open(&key, m)) else {
-                                    waku_core::http::note("party: recv: message not decryptable (wrong key / foreign)");
+                                    note("party: recv: message not decryptable (wrong key / foreign)");
                                     continue;
                                 };
                                 if e.from == me || !guard.accept(&e, now_ms()) {
                                     if e.from != me {
-                                        waku_core::http::note(&format!("party: recv: dropped seq {} (replay/old)", e.seq));
+                                        note(&format!("party: recv: dropped seq {} (replay/old)", e.seq));
                                     }
                                     continue;
                                 }
-                                waku_core::http::note(&format!("party: recv seq {} {}", e.seq, format!("{:?}", e.w).chars().take(40).collect::<String>()));
-                                let _ = tx.send(Msg::Party(e.w));
-                                ctx.request_repaint();
+                                note(&format!("party: recv seq {} {}", e.seq, format!("{:?}", e.w).chars().take(40).collect::<String>()));
+                                hear(e.w);
                             }
                         }
                         Ok(r) => {
                             fails += 1;
-                            waku_core::http::note(&format!("party: subscribe HTTP {}", r.status()));
+                            note(&format!("party: subscribe HTTP {}", r.status()));
                         }
                         Err(e) => {
                             fails += 1;
-                            waku_core::http::note(&format!("party: subscribe {e}"));
+                            note(&format!("party: subscribe {e}"));
                         }
                     }
                     if fails == 3 {
-                        let _ = tx.send(Msg::Party(Wire::Chat {
-                            name: String::new(),
-                            text: crate::i18n::tr("Connection lost. Reconnecting…", "การเชื่อมต่อขาดหาย กำลังเชื่อมต่อใหม่…").into(),
-                        }));
-                        ctx.request_repaint();
+                        let text = if th { "การเชื่อมต่อขาดหาย กำลังเชื่อมต่อใหม่…" } else { "Connection lost. Reconnecting…" };
+                        hear(Wire::Chat { name: String::new(), text: text.into() });
                     }
                     std::thread::sleep(Duration::from_secs((1 << fails.min(4)).min(15)));
                 }
@@ -248,17 +245,18 @@ pub fn start(server: &str, code: &str, tx: Sender<Msg>, ctx: egui::Context) -> R
 
     // send: one at a time, a second apart, bursts merged
     {
-        let (stop, seq, errors) = (stop.clone(), seq.clone(), errors.clone());
+        let stop = stop.clone();
         std::thread::Builder::new()
             .name("party-send".into())
-            .spawn(move || send_loop(out_rx, url, key, me, seq, stop, errors, tx, ctx))
+            .spawn(move || send_loop(out_rx, url, key, me, stop, th, hear))
             .ok();
     }
     Relay { code: pretty(code), out: out_tx, stop }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn send_loop(rx: Receiver<Wire>, url: String, key: [u8; 32], me: u64, seq: Arc<AtomicU64>, stop: Arc<AtomicBool>, errors: Arc<Mutex<Option<Instant>>>, tx: Sender<Msg>, ctx: egui::Context) {
+fn send_loop(rx: Receiver<Wire>, url: String, key: [u8; 32], me: u64, stop: Arc<AtomicBool>, th: bool, hear: Hear) {
+    let mut seq = 0;
+    let mut told: Option<Instant> = None;
     let c = client(Some(Duration::from_secs(15)));
     let mut last_send = Instant::now() - Duration::from_secs(5);
     loop {
@@ -282,7 +280,8 @@ fn send_loop(rx: Receiver<Wire>, url: String, key: [u8; 32], me: u64, seq: Arc<A
                 Wire::Pong { hs, .. } => *hs = now_ms(),
                 _ => {}
             }
-            let e = Envelope { from: me, seq: seq.fetch_add(1, Ordering::Relaxed) + 1, at: now_ms(), w };
+            seq += 1;
+            let e = Envelope { from: me, seq, at: now_ms(), w };
             let body = seal(&key, &e);
             let mut tries = 0;
             loop {
@@ -293,28 +292,19 @@ fn send_loop(rx: Receiver<Wire>, url: String, key: [u8; 32], me: u64, seq: Arc<A
                     Ok(r) if r.status().is_success() => break,
                     Ok(r) if r.status().as_u16() == 429 && tries < 3 => {
                         // over ntfy.sh's limit: tell once a minute, wait, try again
-                        let mut g = errors.lock().unwrap();
-                        if g.is_none_or(|t| t.elapsed() > Duration::from_secs(60)) {
-                            *g = Some(Instant::now());
-                            let _ = tx.send(Msg::Party(Wire::Chat {
-                                name: String::new(),
-                                text: crate::i18n::tr(
-                                    "Daily message limit reached (ntfy.sh). Retrying…",
-                                    "ถึงขีดจำกัดข้อความต่อวันของ ntfy.sh แล้ว กำลังลองใหม่…",
-                                )
-                                .into(),
-                            }));
-                            ctx.request_repaint();
+                        if told.is_none_or(|t| t.elapsed() > Duration::from_secs(60)) {
+                            told = Some(Instant::now());
+                            let text = if th { "ถึงขีดจำกัดข้อความต่อวันของ ntfy.sh แล้ว กำลังลองใหม่…" } else { "Daily message limit reached (ntfy.sh). Retrying…" };
+                            hear(Wire::Chat { name: String::new(), text: text.into() });
                         }
-                        drop(g);
                         std::thread::sleep(Duration::from_secs(6));
                     }
                     Ok(r) => {
-                        waku_core::http::note(&format!("party: publish HTTP {}", r.status()));
+                        note(&format!("party: publish HTTP {}", r.status()));
                         break;
                     }
                     Err(e) if tries < 3 => {
-                        waku_core::http::note(&format!("party: publish {e}"));
+                        note(&format!("party: publish {e}"));
                         std::thread::sleep(Duration::from_secs(2));
                     }
                     Err(_) => break,
@@ -388,7 +378,7 @@ mod tests {
         assert_eq!(out.len(), 2);
         assert!(matches!(out[1], Wire::State { pos, .. } if pos == 3.0));
         // a load after the positions makes them moot
-        let ld = Wire::Load { item: crate::party::tests::item(), pos: 0.0, paused: false, at: 0 };
+        let ld = Wire::Load { item: crate::party::tests::item("e"), pos: 0.0, paused: false, at: 0 };
         let out = coalesce(vec![st(1.0), ld, chat]);
         assert_eq!(out.len(), 2);
         assert!(matches!(out[0], Wire::Load { .. }));
@@ -398,17 +388,17 @@ mod tests {
     #[test]
     fn through_fake_ntfy() {
         let srv = fake_ntfy::start();
-        let ctx = egui::Context::default();
         let (atx, arx) = channel();
         let (btx, brx) = channel();
-        let a = start(&srv, "K7F3-9QMX", atx, ctx.clone());
-        let b = start(&srv, "k7f3 9qmx", btx, ctx.clone());
-        let c_ = start(&srv, "AAAA-BBBB", channel().0, ctx);
+        let to = |tx: Sender<Wire>| -> Hear { Arc::new(move |w| drop(tx.send(w))) };
+        let a = start(&srv, "K7F3-9QMX", false, to(atx));
+        let b = start(&srv, "k7f3 9qmx", false, to(btx));
+        let c_ = start(&srv, "AAAA-BBBB", false, to(channel().0));
         std::thread::sleep(Duration::from_millis(400)); // subscriptions up
         a.send(Wire::Chat { name: "A".into(), text: "hi".into() });
         c_.send(Wire::Chat { name: "C".into(), text: "other room".into() });
         let got = brx.recv_timeout(Duration::from_secs(5)).expect("b hears a");
-        assert!(matches!(got, Msg::Party(Wire::Chat { ref text, .. }) if text == "hi"));
+        assert!(matches!(got, Wire::Chat { ref text, .. } if text == "hi"));
         // a does not hear itself, and nobody hears the other room
         assert!(arx.recv_timeout(Duration::from_millis(1500)).is_err());
         assert!(brx.recv_timeout(Duration::from_millis(1500)).is_err());

@@ -2,7 +2,7 @@
 //! The server (`server/`) keeps one packed `Library` per user; merging happens here. Everything works without it.
 
 use crate::profile::config_dir;
-use crate::store::{Library, SyncState, load_json, now, save_json};
+use crate::store::{Library, Settings, SyncState, load_json, now, save_json};
 use anyhow::{Context, Result, anyhow};
 use reqwest::blocking::{Client, RequestBuilder, Response};
 use serde::{Deserialize, Serialize};
@@ -28,6 +28,8 @@ pub struct Account {
     /// number of the profile picture, 0 = none; a new picture gets a new number
     pub avatar: u64,
     pub created: u64,
+    /// there is a recovery code (servers before those say nothing: no)
+    pub recovery: bool,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub token: String,
 }
@@ -51,8 +53,13 @@ pub fn explain(e: &anyhow::Error) -> (&'static str, &'static str) {
         "bad_name" => ("Names can have 1-30 characters.", "ชื่อที่แสดงต้องมี 1-30 ตัวอักษร"),
         "bad_picture" => ("This picture cannot be used.", "ไม่สามารถใช้รูปนี้ได้"),
         "wrong_login" => ("Incorrect username or password.", "ชื่อผู้ใช้หรือรหัสผ่านไม่ถูกต้อง"),
+        "wrong_recovery" => ("Incorrect username or recovery code.", "ชื่อผู้ใช้หรือรหัสกู้คืนไม่ถูกต้อง"),
         "wrong_password" => ("Incorrect password.", "รหัสผ่านไม่ถูกต้อง"),
         "signed_out" => ("Your session has expired. Please sign in again.", "เซสชันหมดอายุ โปรดเข้าสู่ระบบอีกครั้ง"),
+        "no_user" => ("No account has this username.", "ไม่พบชื่อผู้ใช้นี้"),
+        "yourself" => ("This is your own username.", "นี่คือชื่อผู้ใช้ของคุณเอง"),
+        "too_many_friends" => ("The friend limit has been reached.", "จำนวนเพื่อนถึงขีดจำกัดแล้ว"),
+        "not_friends" => ("You are no longer friends.", "คุณไม่ได้เป็นเพื่อนกับผู้ใช้นี้แล้ว"),
         "slow_down" => ("Too many attempts. Please try again later.", "ลองหลายครั้งเกินไป โปรดลองอีกครั้งภายหลัง"),
         "full" => ("Sign-up is currently closed.", "ขณะนี้ปิดรับสมัครสมาชิก"),
         "offline" => ("Unable to connect. Check your internet connection.", "เชื่อมต่อไม่ได้ โปรดตรวจสอบอินเทอร์เน็ต"),
@@ -60,12 +67,12 @@ pub fn explain(e: &anyhow::Error) -> (&'static str, &'static str) {
     }
 }
 
-static HTTP: LazyLock<Client> = LazyLock::new(|| {
+pub(crate) static HTTP: LazyLock<Client> = LazyLock::new(|| {
     let s = std::time::Duration::from_secs;
     Client::builder().connect_timeout(s(10)).timeout(s(30)).pool_max_idle_per_host(1).redirect(reqwest::redirect::Policy::none()).build().expect("http client")
 });
 
-fn send(r: RequestBuilder) -> Result<Response> {
+pub(crate) fn send(r: RequestBuilder) -> Result<Response> {
     let r = r.send().map_err(|_| Problem("offline".into()))?;
     if r.status().is_success() || r.status() == 304 {
         return Ok(r);
@@ -78,13 +85,14 @@ fn send(r: RequestBuilder) -> Result<Response> {
     Err(Problem(code).into())
 }
 
-fn url(path: &str) -> String {
+pub(crate) fn url(path: &str) -> String {
     format!("{}/v1/{path}", server())
 }
 
 fn forget() {
     let _ = std::fs::remove_file(config_dir().join(FILE));
     let _ = std::fs::remove_file(avatar_path());
+    let _ = std::fs::remove_dir_all(crate::profile::cache_dir().join("friends"));
 }
 
 /// The profile picture on this device (there is one when `avatar` is not 0 and it was fetched).
@@ -92,25 +100,70 @@ pub fn avatar_path() -> PathBuf {
     config_dir().join("avatar.jpg")
 }
 
+/// What this device calls itself in the list of devices.
+fn device() -> String {
+    let name = std::env::var("WAKU_DEVICE").unwrap_or_else(|_| if cfg!(windows) { "Windows PC".into() } else { "Linux PC".into() });
+    name.chars().filter(|c| c.is_ascii_graphic() || *c == ' ').take(60).collect()
+}
+
+/// Somewhere the account is signed in.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Device {
+    pub id: String,
+    pub name: String,
+    pub used: u64,
+    pub here: bool,
+}
+
+/// What signing up and recovering answer: the profile, and the recovery code, shown this once.
+#[derive(Deserialize)]
+struct Entered {
+    #[serde(flatten)]
+    me: Account,
+    #[serde(default)]
+    code: Option<String>,
+}
+
 impl Account {
     pub fn load() -> Option<Account> {
         Some(load_json::<Account>(FILE)).filter(|a| !a.token.is_empty())
     }
 
-    fn enter(path: &str, username: &str, password: &str) -> Result<Account> {
-        let a: Account = send(HTTP.post(url(path)).json(&json!({"username": username, "password": password})))?.json()?;
-        a.keep(None);
-        Ok(a)
+    fn enter(path: &str, body: Value) -> Result<Option<String>> {
+        let e: Entered = send(HTTP.post(url(path)).header("x-device", device()).json(&body))?.json()?;
+        e.me.keep(None);
+        Ok(e.code)
     }
-    pub fn sign_up(username: &str, password: &str) -> Result<Account> {
-        Self::enter("signup", username, password)
+    /// Answers the recovery code, to be shown to the user.
+    pub fn sign_up(username: &str, password: &str) -> Result<Option<String>> {
+        Self::enter("signup", json!({"username": username, "password": password, "recovery": true}))
     }
-    pub fn sign_in(username: &str, password: &str) -> Result<Account> {
-        Self::enter("login", username, password)
+    pub fn sign_in(username: &str, password: &str) -> Result<()> {
+        Self::enter("login", json!({"username": username, "password": password})).map(|_| ())
+    }
+    /// A forgotten password: sets a new one, signs every other device out, and answers the next recovery code.
+    pub fn recover(username: &str, code: &str, new: &str) -> Result<Option<String>> {
+        Self::enter("recover", json!({"username": username, "code": code, "new": new}))
     }
 
-    fn auth(&self, r: RequestBuilder) -> RequestBuilder {
-        r.bearer_auth(&self.token)
+    pub(crate) fn auth(&self, r: RequestBuilder) -> RequestBuilder {
+        r.bearer_auth(&self.token).header("x-device", device())
+    }
+
+    /// Another recovery code; the one before stops working.
+    pub fn new_recovery(&self, password: &str) -> Result<String> {
+        let v: Value = send(self.auth(HTTP.post(url("recovery")).json(&json!({"password": password}))))?.json()?;
+        save_json(FILE, &Account { recovery: true, ..self.clone() });
+        v["code"].as_str().map(String::from).context("no code")
+    }
+    pub fn devices(&self) -> Result<Vec<Device>> {
+        Ok(send(self.auth(HTTP.get(url("devices"))))?.json()?)
+    }
+    /// None: every device but this one.
+    pub fn sign_out_device(&self, id: Option<&str>) -> Result<Vec<Device>> {
+        send(self.auth(HTTP.post(url("devices")).json(&json!({"id": id}))))?;
+        self.devices()
     }
 
     /// Save the profile the server answered with, and fetch the picture if it is another one than `old`.
@@ -180,16 +233,29 @@ pub struct Synced {
 }
 
 impl Library {
+    /// The copy `sync` works with.
+    pub fn for_sync(&mut self, settings: &Settings) -> Library {
+        self.note_settings(settings);
+        self.clone()
+    }
+
     /// Take in a sync's result. The library may have changed while it ran: that is kept, and goes with the next one.
-    pub fn synced(&mut self, s: Synced) {
+    /// True when it changed the settings.
+    pub fn synced(&mut self, s: Synced, settings: &mut Settings) -> bool {
+        self.note_settings(settings);
         self.merge(&s.news);
         self.sync = s.state;
         self.save();
+        let changed = self.apply_settings(settings);
+        if changed {
+            settings.save();
+        }
+        changed
     }
 }
 
 /// Exchange changes with the server. `private` names the sites whose shows never leave this device.
-/// `local` is a copy of the library in use.
+/// `local` comes from `Library::for_sync`.
 pub fn sync(local: &Library, private: impl Fn(&str) -> bool) -> Result<Synced> {
     static ONE: Mutex<()> = Mutex::new(());
     let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());

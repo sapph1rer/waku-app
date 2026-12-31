@@ -41,9 +41,11 @@ object Share {
         return true
     }
 
+    fun link(source: String, url: String, title: String) = Uri.Builder().scheme("waku").authority("anime")
+        .appendQueryParameter("s", source).appendQueryParameter("u", url).appendQueryParameter("t", title).build().toString()
+
     fun send(context: Context, source: String, url: String, title: String) {
-        val link = Uri.Builder().scheme("waku").authority("anime")
-            .appendQueryParameter("s", source).appendQueryParameter("u", url).appendQueryParameter("t", title).build()
+        val link = link(source, url, title)
         val text = "$title\n$link\n\nหากลิงก์เปิดไม่ได้ ให้วางข้อความนี้ในช่องค้นหาของ Waku"
         context.startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, text), "แชร์"))
     }

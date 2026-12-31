@@ -25,6 +25,8 @@ const MAX_AVATAR: usize = 128 * 1024;
 /// a device not seen for this long has to sign in again
 const SESSION: u64 = 180 * DAY;
 
+mod friends;
+
 struct App {
     db: Mutex<Connection>,
     /// attempts per key: (how many, when the counting started)
@@ -74,8 +76,13 @@ impl App {
                  avatar BLOB, data BLOB);
              CREATE TABLE IF NOT EXISTS sessions (
                  token BLOB PRIMARY KEY, user INTEGER NOT NULL REFERENCES users ON DELETE CASCADE, used INTEGER NOT NULL) WITHOUT ROWID;
-             CREATE INDEX IF NOT EXISTS sessions_user ON sessions (user);",
+             CREATE INDEX IF NOT EXISTS sessions_user ON sessions (user);
+             -- a table of its own: the version before this one still works with the database if it has to come back
+             CREATE TABLE IF NOT EXISTS devices (
+                 token BLOB PRIMARY KEY REFERENCES sessions ON DELETE CASCADE, name TEXT NOT NULL, created INTEGER NOT NULL) WITHOUT ROWID;
+             CREATE TABLE IF NOT EXISTS recovery (user INTEGER PRIMARY KEY REFERENCES users ON DELETE CASCADE, code BLOB NOT NULL);",
         )?;
+        db.execute_batch(friends::TABLES)?;
         db.execute("DELETE FROM sessions WHERE used < ?1", [now().saturating_sub(SESSION)])?;
         Ok(App { db: Mutex::new(db), tries: Mutex::default(), hashing: tokio::sync::Semaphore::new(8), max_users })
     }
@@ -132,10 +139,11 @@ impl App {
         if self.check(password, Some(hash)).await? { Ok(()) } else { Err(Fail(StatusCode::FORBIDDEN, "wrong_password")) }
     }
 
-    fn sign_in(&self, user: i64) -> Res<Json<Value>> {
+    fn sign_in(&self, user: i64, h: &HeaderMap) -> Res<Json<Value>> {
         let token = hex(&random::<32>());
         let db = self.db();
         db.execute("INSERT INTO sessions VALUES (?1, ?2, ?3)", params![digest(&token), user, now()])?;
+        db.execute("INSERT INTO devices VALUES (?1, ?2, ?3)", params![digest(&token), device(h), now()])?;
         // the newest 20 devices
         db.execute("DELETE FROM sessions WHERE user = ?1 AND token NOT IN (SELECT token FROM sessions WHERE user = ?1 ORDER BY used DESC LIMIT 20)", [user])?;
         let mut v = profile(&db, user)?;
@@ -144,15 +152,34 @@ impl App {
     }
 }
 
+/// The kind of device, as its app tells.
+fn device(h: &HeaderMap) -> String {
+    let name = h.get("x-device").and_then(|v| v.to_str().ok()).unwrap_or("");
+    name.chars().filter(|c| c.is_ascii_graphic() || *c == ' ').take(60).collect::<String>().trim().to_string()
+}
+
+/// A new recovery code, 100 random bits: `K7F3Q-9QMXA-…`. Only its digest is kept.
+fn new_recovery(db: &Connection, user: i64) -> rusqlite::Result<String> {
+    let code: String = random::<20>().iter().map(|b| b"0123456789ABCDEFGHJKMNPQRSTVWXYZ"[(b & 31) as usize] as char).collect();
+    db.execute("INSERT OR REPLACE INTO recovery VALUES (?1, ?2)", params![user, digest(&code)])?;
+    Ok([&code[..5], &code[5..10], &code[10..15], &code[15..]].join("-"))
+}
+
+/// The code as somebody typed it: any case, any dashes, and the letters that look like digits.
+fn typed_code(s: &str) -> String {
+    let c = s.chars().filter(char::is_ascii_alphanumeric).take(40).map(|c| c.to_ascii_uppercase());
+    c.map(|c| match c { 'O' => '0', 'I' | 'L' => '1', c => c }).collect()
+}
+
 /// Only this is stored: a stolen database holds no usable token.
 fn digest(token: &str) -> [u8; 32] {
     Sha256::digest(token).into()
 }
 
 fn profile(db: &Connection, user: i64) -> rusqlite::Result<Value> {
-    db.query_row("SELECT username, name, avatar_v, avatar IS NOT NULL, created FROM users WHERE id = ?1", [user], |r| {
+    db.query_row("SELECT username, name, avatar_v, avatar IS NOT NULL, created, EXISTS (SELECT 1 FROM recovery WHERE user = id) FROM users WHERE id = ?1", [user], |r| {
         let picture = if r.get(3)? { r.get(2)? } else { 0i64 };
-        Ok(json!({"username": r.get::<_, String>(0)?, "name": r.get::<_, String>(1)?, "avatar": picture, "created": r.get::<_, i64>(4)?}))
+        Ok(json!({"username": r.get::<_, String>(0)?, "name": r.get::<_, String>(1)?, "avatar": picture, "created": r.get::<_, i64>(4)?, "recovery": r.get::<_, bool>(5)?}))
     })
 }
 
@@ -180,8 +207,13 @@ impl FromRequestParts<Arc<App>> for User {
         let t = now();
         let (id, used): (i64, u64) =
             db.query_row("SELECT user, used FROM sessions WHERE token = ?1 AND used > ?2", params![token, t.saturating_sub(SESSION)], |r| Ok((r.get(0)?, r.get(1)?))).optional()?.ok_or(OUT)?;
-        if used + DAY < t {
+        if used + 3600 < t {
             db.execute("UPDATE sessions SET used = ?2 WHERE token = ?1", params![token, t])?;
+        }
+        // signed in with an app that did not tell yet
+        let name = device(&p.headers);
+        if !name.is_empty() {
+            db.execute("INSERT INTO devices VALUES (?1, ?2, ?3) ON CONFLICT DO UPDATE SET name = ?2 WHERE name <> ?2", params![token, name, t])?;
         }
         Ok(User { id, token })
     }
@@ -191,6 +223,9 @@ impl FromRequestParts<Arc<App>> for User {
 struct Login {
     username: String,
     password: String,
+    /// signing up: the app can show a recovery code
+    #[serde(default)]
+    recovery: bool,
 }
 
 fn good_password(p: &str) -> Res<()> {
@@ -223,7 +258,10 @@ async fn signup(State(app): Ctx, h: HeaderMap, Json(l): Json<Login>) -> Res<Json
         }
         db.last_insert_rowid()
     };
-    app.sign_in(id)
+    let code = if l.recovery { Some(new_recovery(&app.db(), id)?) } else { None };
+    let mut v = app.sign_in(id, &h)?;
+    v["code"] = json!(code);
+    Ok(v)
 }
 
 async fn login(State(app): Ctx, h: HeaderMap, Json(l): Json<Login>) -> Res<Json<Value>> {
@@ -236,9 +274,75 @@ async fn login(State(app): Ctx, h: HeaderMap, Json(l): Json<Login>) -> Res<Json<
     let found: Option<(i64, String)> = app.db().query_row("SELECT id, hash FROM users WHERE username = ?1", [&username], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
     let (id, hash) = found.unzip();
     match (app.check(l.password, hash).await?, id) {
-        (true, Some(id)) => app.sign_in(id),
+        (true, Some(id)) => app.sign_in(id, &h),
         _ => Err(Fail(StatusCode::FORBIDDEN, "wrong_login")),
     }
+}
+
+#[derive(Deserialize)]
+struct Recover {
+    username: String,
+    code: String,
+    new: String,
+}
+/// A new password for somebody who forgot theirs. The code works once: the answer has the next one.
+async fn recover(State(app): Ctx, h: HeaderMap, Json(r): Json<Recover>) -> Res<Json<Value>> {
+    const WRONG: Fail = Fail(StatusCode::FORBIDDEN, "wrong_recovery");
+    good_password(&r.new)?;
+    app.limit(format!("l{}", address(&h)), 20, 600)?;
+    let code = digest(&typed_code(&r.code));
+    let find = "SELECT id FROM users JOIN recovery ON user = id WHERE username = ?1 AND code = ?2";
+    let username = r.username.trim().to_ascii_lowercase();
+    let id: i64 = app.db().query_row(find, params![username, code], |r| r.get(0)).optional()?.ok_or(WRONG)?;
+    let hash = app.hash(r.new).await?;
+    let next = {
+        let mut db = app.db();
+        let t = db.transaction()?;
+        // used meanwhile by somebody else?
+        if t.execute("DELETE FROM recovery WHERE user = ?1 AND code = ?2", params![id, code])? == 0 {
+            return Err(WRONG);
+        }
+        t.execute("UPDATE users SET hash = ?2 WHERE id = ?1", params![id, hash])?;
+        t.execute("DELETE FROM sessions WHERE user = ?1", [id])?;
+        let next = new_recovery(&t, id)?;
+        t.commit()?;
+        next
+    };
+    let mut v = app.sign_in(id, &h)?;
+    v["code"] = json!(next);
+    Ok(v)
+}
+
+/// Another recovery code; the one before stops working.
+async fn recovery(State(app): Ctx, u: User, Json(d): Json<Delete>) -> Res<Json<Value>> {
+    app.confirm(u.id, d.password).await?;
+    Ok(Json(json!({"code": new_recovery(&app.db(), u.id)?})))
+}
+
+/// Where the user is signed in, the last used first.
+async fn devices(State(app): Ctx, u: User) -> Res<Json<Value>> {
+    let db = app.db();
+    let mut q = db.prepare_cached("SELECT s.token, coalesce(d.name, ''), s.used, coalesce(d.created, 0) FROM sessions s LEFT JOIN devices d ON d.token = s.token WHERE s.user = ?1 ORDER BY s.used DESC")?;
+    let rows = q.query_map([u.id], |r| {
+        let token: [u8; 32] = r.get(0)?;
+        // the start of the digest names a device; nothing can be done with it but this
+        Ok(json!({"id": hex(&token[..8]), "name": r.get::<_, String>(1)?, "used": r.get::<_, i64>(2)?, "created": r.get::<_, i64>(3)?, "here": token == u.token}))
+    })?;
+    Ok(Json(Value::Array(rows.collect::<rusqlite::Result<_>>()?)))
+}
+
+#[derive(Deserialize)]
+struct Out {
+    /// none: every device but this one
+    id: Option<String>,
+}
+async fn sign_out_device(State(app): Ctx, u: User, Json(o): Json<Out>) -> Res<StatusCode> {
+    let db = app.db();
+    match o.id {
+        Some(id) => db.execute("DELETE FROM sessions WHERE user = ?1 AND lower(hex(substr(token, 1, 8))) = ?2", params![u.id, id])?,
+        None => db.execute("DELETE FROM sessions WHERE user = ?1 AND token <> ?2", params![u.id, u.token])?,
+    };
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn logout(State(app): Ctx, u: User) -> Res<StatusCode> {
@@ -335,6 +439,15 @@ fn router(app: Arc<App>) -> Router {
         .route("/v1/signup", post(signup))
         .route("/v1/login", post(login))
         .route("/v1/logout", post(logout))
+        .route("/v1/recover", post(recover))
+        .route("/v1/recovery", post(recovery))
+        .route("/v1/devices", get(devices).post(sign_out_device))
+        .route("/v1/friends", get(friends::list).post(friends::add))
+        .route("/v1/friends/remove", post(friends::remove))
+        .route("/v1/mail", post(friends::send))
+        .route("/v1/mail/remove", post(friends::unsend))
+        .route("/v1/watching", put(friends::watching))
+        .route("/v1/avatar/{username}", get(friends::picture))
         .route("/v1/me", get(me).patch(rename))
         .route("/v1/password", post(password))
         .route("/v1/delete", post(delete))

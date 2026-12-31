@@ -68,6 +68,9 @@ macro_rules! trf {
             format!($en)
         }
     };
+    ($en:literal, $th:literal, $($arg:expr),+) => {
+        if $crate::i18n::is_th() { format!($th, $($arg),+) } else { format!($en, $($arg),+) }
+    };
 }
 
 /// Tags the engine reports in English, shown in the UI language.

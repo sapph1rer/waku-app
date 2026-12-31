@@ -164,6 +164,9 @@ impl WakuApp {
             Some(Err(e)) => {
                 widgets::problem_card(&mut h, &crate::app::friendly_error(e), e);
                 h.add_space(8.0);
+                if widgets::ghost_button(&mut h, &format!("{}  {}", icon::BUG, tr("Report a problem", "รายงานปัญหา"))).clicked() {
+                    self.write_report(&[(tr("Anime", "เรื่อง"), card.title.clone()), (tr("Source", "แหล่ง"), card.source.clone()), (tr("Page", "หน้าเว็บ"), card.url.clone())], e);
+                }
                 if widgets::outline_button(
                     &mut h,
                     &format!(
@@ -380,6 +383,9 @@ impl WakuApp {
                     ));
                     if r.clicked() {
                         card_act = Some(crate::metaui::CardAct::Identify(card.clone()));
+                    }
+                    if !self.mgr.is_adult(&d.source) && widgets::secondary_button(ui, &format!("{}  {}", icon::SHARE_NETWORK, tr("Share", "แชร์"))).clicked() {
+                        self.share(&d.source, &d.url, &d.title);
                     }
                 });
                 if in_list {

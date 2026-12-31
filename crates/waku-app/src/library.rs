@@ -1,7 +1,7 @@
 //! My List and History, and what the user sorts the list with: a status per show and groups of their own.
 //! Both are kept in the library's notes, so they are the same on the phone.
 
-use crate::app::WakuApp;
+use crate::app::{Msg, WakuApp};
 use crate::i18n::{self, tr};
 use crate::theme::*;
 use crate::trf;
@@ -10,6 +10,7 @@ use chrono::{Datelike, Local, TimeZone};
 use egui::{Align2, CornerRadius, CursorIcon, Frame, Margin, Rect, RichText, Sense, Stroke, Ui, pos2, vec2};
 use egui_phosphor::regular as icon;
 use waku_core::store::HistoryEntry;
+use waku_core::{AnimeCard, AnimeDetail};
 
 const STATUS: [(&str, &str, &str); 4] = [("watching", "Watching", "กำลังดู"), ("plan", "Plan to watch", "อยากดู"), ("done", "Completed", "ดูจบ"), ("hold", "On hold", "พักไว้")];
 
@@ -38,6 +39,10 @@ pub fn modal(ctx: &egui::Context, id: &str, add: impl FnOnce(&mut Ui)) -> bool {
             add(ui);
         })
         .should_close()
+}
+
+fn newest(d: &AnimeDetail) -> u32 {
+    d.episodes.iter().map(|e| e.num as u32).max().unwrap_or(0)
 }
 
 impl WakuApp {
@@ -188,6 +193,95 @@ impl WakuApp {
                 });
             });
             self.list_ui.deleting = !close && !away;
+        }
+    }
+
+    /// Looks up how far the shows of My List are out: at start, when the list changes, and every six hours.
+    pub fn find_fresh(&mut self) {
+        let n = self.lib.my_list.len();
+        if self.fresh_at.is_some_and(|(at, len)| len == n && at.elapsed().as_secs() < 6 * 3600) {
+            return;
+        }
+        self.fresh_at = Some((std::time::Instant::now(), n));
+        let cards: Vec<_> = self.lib.my_list.iter().filter(|c| !self.mgr.is_adult(&c.source)).take(30).cloned().collect();
+        self.spawn(move |m| Msg::Fresh(cards.into_iter().filter_map(|c| m.detail(&c.source, &c.url).ok().map(|d| (c, newest(&d)))).collect()));
+    }
+
+    pub fn fresh_found(&mut self, found: Vec<(AnimeCard, u32)>) {
+        for (c, n) in found.iter().filter(|f| f.1 > 0) {
+            if self.known_ep(&c.url).is_none() {
+                self.lib.note(&format!("ep:{}", c.url), (*n).into()); // first look: nothing is "new" yet
+            }
+        }
+        self.lib.save();
+        self.fresh = found;
+    }
+
+    pub fn fresh_shown(&self) -> Vec<(AnimeCard, u32)> {
+        self.fresh.iter().filter(|(c, n)| self.lib.in_list(&c.url) && self.known_ep(&c.url).is_some_and(|k| *n > k)).cloned().collect()
+    }
+
+    /// The newest episode of a show the user knows of.
+    fn known_ep(&self, url: &str) -> Option<u32> {
+        self.lib.notes.get(&format!("ep:{url}"))?.value.as_u64().map(|n| n as u32)
+    }
+
+    /// The user is looking at the episode list.
+    pub fn episodes_seen(&mut self, url: &str, d: &AnimeDetail) {
+        let n = newest(d);
+        if self.lib.in_list(url) && n > self.known_ep(url).unwrap_or(0) {
+            self.lib.note(&format!("ep:{url}"), n.into());
+            self.lib.save();
+        }
+    }
+
+    pub fn share(&mut self, source: &str, url: &str, title: &str) {
+        let Some(link) = waku_core::share::link(&self.mgr, source, url, title) else { return };
+        if self.friends.all.friends.is_empty() {
+            self.copy_link(title, &link);
+        } else {
+            self.send_to_friends(tr("Share", "แชร์"), waku_core::friends::Body::Anime { link, title: title.into() });
+        }
+    }
+
+    pub fn copy_link(&mut self, title: &str, link: &str) {
+        let how = tr("If the link does not open, paste this message into Waku's search box", "หากลิงก์เปิดไม่ได้ ให้วางข้อความนี้ในช่องค้นหาของ Waku");
+        self.ctx.copy_text(format!("{title}\n{link}\n\n{how}"));
+        self.notify(tr("Link copied", "คัดลอกลิงก์แล้ว"));
+    }
+
+    /// Opens a report the user reads, adds to and sends where they like; the app itself sends nothing.
+    pub fn write_report(&mut self, facts: &[(&str, String)], cause: &str) {
+        let mut t = format!("{}\n{}: \n\n", tr("Waku problem report", "รายงานปัญหา Waku"), tr("What happened", "รายละเอียดปัญหา"));
+        for (k, v) in facts {
+            t += &format!("{k}: {v}\n");
+        }
+        if !cause.is_empty() {
+            t += &format!("{}: {}\n", tr("Cause", "สาเหตุ"), waku_core::share::safe_cause(cause));
+        }
+        t += &format!("{} {} · {} {}", tr("App", "แอป"), env!("CARGO_PKG_VERSION"), std::env::consts::OS, std::env::consts::ARCH);
+        self.report = Some(t);
+    }
+
+    pub fn report_modal(&mut self, ctx: &egui::Context) {
+        let Some(mut t) = self.report.take() else { return };
+        let mut close = false;
+        let away = modal(ctx, "report", |ui| {
+            ui.label(RichText::new(tr("Report a problem", "รายงานปัญหา")).font(bold(18.0)));
+            ui.add_space(8.0);
+            ui.add(egui::TextEdit::multiline(&mut t).desired_width(f32::INFINITY).desired_rows(9));
+            ui.add_space(12.0);
+            ui.horizontal(|ui| {
+                if widgets::primary_button(ui, tr("Copy text", "คัดลอกข้อความ")).clicked() {
+                    ui.ctx().copy_text(t.clone());
+                    self.notify(tr("Report copied", "คัดลอกรายงานแล้ว"));
+                    close = true;
+                }
+                close |= widgets::ghost_button(ui, tr("Cancel", "ยกเลิก")).clicked();
+            });
+        });
+        if !close && !away {
+            self.report = Some(t);
         }
     }
 

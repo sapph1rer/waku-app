@@ -67,6 +67,8 @@ pub enum Msg {
         seq: u64,
         res: Result<Vec<AnimeMeta>, String>,
     },
+    /// how far each My List show is out: (card, newest episode)
+    Fresh(Vec<(AnimeCard, u32)>),
     /// one week of the airing schedule (key = local Monday 00:00)
     Schedule {
         week: u64,
@@ -85,7 +87,7 @@ pub enum Msg {
         res: Result<Option<(String, u32)>, String>,
     },
     /// a message from the watch party
-    Party(crate::party::Wire),
+    Party(waku_core::party::Wire),
     /// the watch party connection closed (guest)
     PartyClosed,
     /// the watch party is on another show: its page was loaded, play this episode from `pos`
@@ -106,7 +108,13 @@ pub enum Msg {
     /// the picture behind a link was downloaded (for the picture search)
     SceneBytes(Result<Vec<u8>, String>),
     /// an account request is done
-    Account(Result<(), String>),
+    Account(Result<crate::account::Answer, String>),
+    /// (the user asked for it, whose friends, they)
+    Friends(bool, String, Result<waku_core::friends::Friends, String>),
+    Face((String, u64), Option<Vec<u8>>),
+    /// (to whom, how it went)
+    Sent(String, Result<(), String>),
+    Nothing,
     /// a sync with the account's server is done
     Synced(Result<Box<waku_core::account::Synced>, String>),
     /// a background job panicked (details in crash.log)
@@ -223,6 +231,7 @@ pub struct WakuApp {
     pub settings: Settings,
     pub lib: Library,
     pub acct: crate::account::AccountUi,
+    pub friends: crate::friends::FriendsUi,
     pub tx: Sender<Msg>,
     rx: Receiver<Msg>,
     pub images: Images,
@@ -281,6 +290,12 @@ pub struct WakuApp {
     /// the "are you 18?" question of the 18+ sources switch is up
     pub adult_confirm: bool,
     pub list_ui: crate::library::ListUi,
+    /// newest episode of the My List shows, as last looked up
+    pub fresh: Vec<(AnimeCard, u32)>,
+    /// when that was, and how long the list was then
+    pub fresh_at: Option<(std::time::Instant, usize)>,
+    /// the problem report being written
+    pub report: Option<String>,
     /// asking before the history is cleared
     pub clearing: bool,
     /// cards without a picture whose series page was looked at for one
@@ -330,6 +345,7 @@ impl WakuApp {
         let check_on_start = settings.check_updates && !settings.update_repo.trim().is_empty();
         let presence = crate::discord::Presence::start(&settings.discord_app_id);
         i18n::set(Lang::from_code(&settings.language));
+        waku_core::stats::UTC_OFFSET.store(chrono::Local::now().offset().local_minus_utc() as i64, std::sync::atomic::Ordering::Relaxed);
         cc.egui_ctx
             .set_zoom_factor(settings.ui_scale.clamp(0.7, 2.0));
         let mgr = Arc::new(SourceManager::load());
@@ -375,6 +391,7 @@ impl WakuApp {
             settings,
             lib: Library::load(),
             acct: crate::account::AccountUi::load(),
+            friends: Default::default(),
             tx,
             rx,
             images,
@@ -424,6 +441,9 @@ impl WakuApp {
             hint_tried: Default::default(),
             adult_confirm: false,
             list_ui: Default::default(),
+            fresh: Vec::new(),
+            fresh_at: None,
+            report: None,
             clearing: false,
             poster_tried: Default::default(),
             identify: None,
@@ -1070,6 +1090,7 @@ impl WakuApp {
                         let found = res.as_ref().ok().cloned();
                         d.data = Some(res);
                         if let Some(data) = found {
+                            self.episodes_seen(&url, &data);
                             self.ensure_meta_detail(&data);
                         }
                     }
@@ -1107,6 +1128,10 @@ impl WakuApp {
                 Msg::Update { manual, res } => self.on_update(manual, res),
                 Msg::Installed(res) => self.on_installed(res),
                 Msg::Account(r) => self.on_account(r),
+                Msg::Friends(user, whose, r) => self.on_friends(user, whose, r),
+                Msg::Face(k, b) => self.on_face(k, b),
+                Msg::Sent(who, r) => self.on_sent(who, r),
+                Msg::Nothing => {}
                 Msg::Synced(r) => self.on_synced(r),
                 Msg::Crashed => {
                     self.notify(tr("Something went wrong. Please try again.", "เกิดข้อผิดพลาด โปรดลองอีกครั้ง").to_string());
@@ -1138,6 +1163,7 @@ impl WakuApp {
                 Msg::SourceTested(id) => {
                     self.src_testing.remove(&id);
                 }
+                Msg::Fresh(found) => self.fresh_found(found),
                 Msg::Schedule { week, res } => {
                     self.sched.insert(week, Some(res));
                 }
@@ -1227,6 +1253,12 @@ impl WakuApp {
                 ui.painter().circle_filled(c, rad + 2.5, ACCENT);
             }
             self.paint_avatar(ui.painter(), c, rad);
+            let news = self.friends.all.news();
+            if news > 0 {
+                let c = c + vec2(15.0, -15.0);
+                ui.painter().circle_filled(c, 9.0, ACCENT_HI);
+                ui.painter().text(c, egui::Align2::CENTER_CENTER, news.min(99), bold(11.0), Color32::BLACK);
+            }
             if resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tr("Profile", "โปรไฟล์")).clicked() {
                 self.go(Page::Profile);
             }
@@ -1305,6 +1337,7 @@ impl WakuApp {
         let mut close = false;
         let mut next: Option<(AnimeDetail, Episode)> = None;
         let mut pick: Option<(AnimeDetail, Episode)> = None;
+        let mut report = false;
         let nxt = self.next_episode();
         let Some(p) = &self.play else { return };
         ui.horizontal(|ui| {
@@ -1370,9 +1403,15 @@ impl WakuApp {
                     {
                         pick = Some((p.detail.clone(), p.ep.clone()));
                     }
+                    report = p.ok == Some(false) && widgets::ghost_button(ui, &format!("{}  {}", icon::BUG, tr("Report a problem", "รายงานปัญหา"))).clicked();
                 }
             });
         });
+        if report {
+            let (d, cause) = (&p.detail, p.lines.last().cloned().unwrap_or_default());
+            let facts = [(tr("Anime", "เรื่อง"), d.title.clone()), (tr("Episode", "ตอน"), p.ep_label.clone()), (tr("Source", "แหล่ง"), d.source.clone()), (tr("Page", "หน้าเว็บ"), p.ep.url.clone())];
+            self.write_report(&facts, &cause);
+        }
         if close {
             self.play = None;
         }
@@ -1731,6 +1770,7 @@ impl eframe::App for WakuApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.friends_exit();
         self.account_exit();
     }
 
@@ -1741,6 +1781,7 @@ impl eframe::App for WakuApp {
         self.drain();
         self.discord_tick();
         self.account_tick();
+        self.friends_tick();
         let splash_ctx = ctx.clone();
 
         // the built-in player takes the whole window while it is open
@@ -1750,6 +1791,7 @@ impl eframe::App for WakuApp {
                 .show(ui, |ui| self.player_screen(ui));
             // the watch party follows the player (and its chat floats over the video)
             self.party_ui(&ctx);
+            self.sending_modal(&ctx);
             self.toast(&ctx);
             return;
         }
@@ -1848,6 +1890,8 @@ impl eframe::App for WakuApp {
         self.party_ui(&ctx);
         self.identify_modal(&ctx);
         self.group_modals(&ctx);
+        self.report_modal(&ctx);
+        self.sending_modal(&ctx);
         self.scene_dialog(&ctx);
         self.toast(&ctx);
         self.splash(&splash_ctx);

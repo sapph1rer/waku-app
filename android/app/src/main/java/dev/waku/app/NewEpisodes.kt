@@ -22,8 +22,13 @@ import java.util.concurrent.TimeUnit
 
 /** Anime in My List that have an episode newer than the one the user last saw. */
 object NewEps {
-    /** (card, latest episode number) */
-    var fresh by mutableStateOf<List<Pair<JSONObject, Int>>>(emptyList())
+    private var found by mutableStateOf<List<Pair<JSONObject, Int>>>(emptyList())
+
+    /** (card, latest episode number); without those seen meanwhile, on this device or another one */
+    val fresh get() = found.filter { (c, n) -> n > known(c.getString("url")) }
+
+    /** The newest episode the user knows of. */
+    private fun known(url: String) = (Notes.get("ep:$url") as? Number)?.toInt() ?: 0
 
     private fun prefs(c: Context) = c.getSharedPreferences("waku", Context.MODE_PRIVATE)
     fun enabled(c: Context) = prefs(c).getBoolean("notify_new", true)
@@ -31,31 +36,32 @@ object NewEps {
 
     fun latest(episodes: List<JSONObject>): Int = episodes.maxOfOrNull { it.optDouble("num", 0.0).takeIf { n -> !n.isNaN() }?.toInt() ?: 0 } ?: 0
 
-    /** The user has looked at the list: this is the newest episode they know of. */
-    fun seen(c: Context, url: String, latest: Int) {
-        if (latest > prefs(c).getInt("ep_$url", 0)) prefs(c).edit().putInt("ep_$url", latest).apply()
-        fresh = fresh.filter { it.first.getString("url") != url }
-    }
+    /** The user has looked at the list. */
+    fun seen(url: String, latest: Int) { if (Lib.has(url) && latest > known(url)) Notes.set("ep:$url", latest) }
 
     /** Looks at each saved anime's episode list (a few at a time); notifies about new ones when asked to. */
     suspend fun scan(c: Context, notify: Boolean) {
         val adult = Core.list("sources").filter { it.getBoolean("adult") }.map { it.getString("id") }.toSet()
-        val items = (Core.obj("library").optJSONArray("my_list") ?: JSONArray()).objects().filter { it.getString("source") !in adult }.take(30)
+        val library = Core.obj("library")
+        val notes = library.optJSONObject("notes")
+        val items = (library.optJSONArray("my_list") ?: JSONArray()).objects().filter { it.getString("source") !in adult }.take(30)
         val p = prefs(c)
-        val found = ArrayList<Pair<JSONObject, Int>>()
+        val news = ArrayList<Pair<JSONObject, Int>>()
         for (card in items) {
             val url = card.getString("url")
             val last = runCatching { latest(Core.obj("detail", "source" to card.getString("source"), "url" to url).getJSONArray("episodes").objects()) }
                 .getOrElse { if (it is CancellationException) throw it; 0 }
             if (last == 0) continue
-            val known = p.getInt("ep_$url", -1)
-            if (known < 0) { p.edit().putInt("ep_$url", last).apply(); continue } // first look: nothing is "new" yet
+            val noted = notes?.optJSONObject("ep:$url")?.optInt("value", -1) ?: -1
+            // up to v0.7.0 this was in the app's preferences; first look: nothing is "new" yet
+            val known = if (noted >= 0) noted else p.getInt("ep_$url", last).also { Core.ask("note", "key" to "ep:$url", "value" to it) }
             if (last > known) {
-                found += card to last
+                news += card to last
                 if (notify && last > p.getInt("nt_$url", 0)) { notify(c, card, last); p.edit().putInt("nt_$url", last).apply() }
             }
         }
-        fresh = found
+        if (!notify) Lib.refresh() // the notes from above
+        found = news
     }
 
     private fun notify(c: Context, card: JSONObject, ep: Int) {
@@ -85,6 +91,7 @@ object NewEps {
     class Check(c: Context, p: WorkerParameters) : CoroutineWorker(c, p) {
         override suspend fun doWork(): Result {
             if (!enabled(applicationContext)) return Result.success()
+            runCatching { Core.ask("sync") } // seen on another device: nothing to tell
             return runCatching { scan(applicationContext, true) }.fold({ Result.success() }, { if (it is CancellationException) throw it; Result.retry() })
         }
     }

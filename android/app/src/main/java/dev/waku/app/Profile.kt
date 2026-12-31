@@ -1,5 +1,7 @@
 package dev.waku.app
 
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
@@ -7,6 +9,7 @@ import android.graphics.ImageDecoder
 import android.media.ThumbnailUtils
 import android.net.Uri
 import android.os.Build
+import android.os.PersistableBundle
 import android.util.Base64
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -19,6 +22,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
@@ -36,8 +40,10 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.contentType
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
@@ -73,9 +79,12 @@ object Me {
         try { Core.ask(op, *args) } finally { withContext(NonCancellable) { refresh() } } // a refused key signs this device out
     }
 
-    /** `op`: signIn or signUp. The first sync does not depend on the form, which goes away right then. */
-    suspend fun enter(op: String, username: String, password: String) {
-        Core.ask(op, "username" to username, "password" to password)
+    /** A recovery code the user has not confirmed yet: it cannot be shown again. */
+    var code by mutableStateOf<String?>(null)
+
+    /** `op`: signIn, signUp or recover. The first sync does not depend on the form, which goes away right then. */
+    suspend fun enter(op: String, username: String, password: String, recovery: String) {
+        code = Core.ask(op, "username" to username, "password" to password, "code" to recovery) as? String
         syncLater()
         refresh()
     }
@@ -87,6 +96,7 @@ object Me {
             refresh()
             if (json == null) return
             Lib.json = Core.obj("sync")
+            Prefs.refresh() // another device may have changed them
             problem = null
         } catch (e: CancellationException) {
             throw e
@@ -139,8 +149,28 @@ fun ProfileScreen(nav: Nav) {
         }
         Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(start = 16.dp, end = 16.dp, bottom = 32.dp).animateContentSize(), horizontalAlignment = Alignment.CenterHorizontally) {
             val me = Me.json
-            if (me == null) SignIn() else Profile(me)
+            if (me == null) SignIn() else Profile(me, nav)
         }
+    }
+    Me.code?.let { code ->
+        val context = LocalContext.current
+        AlertDialog(
+            {}, title = { Text("รหัสกู้คืนบัญชี") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
+                    Text("ใช้ตั้งรหัสผ่านใหม่เมื่อลืมรหัสผ่าน โปรดเก็บไว้ในที่ปลอดภัย รหัสนี้จะแสดงเพียงครั้งเดียว")
+                    SelectionContainer { Text(code, Modifier.fillMaxWidth(), fontSize = 19.sp, fontWeight = FontWeight.Bold, fontFamily = FontFamily.Monospace, textAlign = TextAlign.Center) }
+                }
+            },
+            confirmButton = { TextButton({ Me.code = null }) { Text("บันทึกแล้ว") } },
+            dismissButton = {
+                TextButton({
+                    val clip = ClipData.newPlainText("Waku", code)
+                    clip.description.extras = PersistableBundle().apply { putBoolean("android.content.extra.IS_SENSITIVE", true) } // no preview on the screen
+                    context.getSystemService(ClipboardManager::class.java).setPrimaryClip(clip)
+                }) { Text("คัดลอก") }
+            },
+        )
     }
 }
 
@@ -159,12 +189,15 @@ private fun PasswordField(value: String, label: String, new: Boolean, done: () -
 @Composable
 private fun SignIn() {
     val scope = rememberCoroutineScope()
-    var new by rememberSaveable { mutableStateOf(false) }
+    var mode by rememberSaveable { mutableStateOf("signIn") } // or signUp, recover
+    val new = mode != "signIn" // a new password
+    val name = when (mode) { "signUp" -> "สร้างบัญชี"; "recover" -> "ตั้งรหัสผ่านใหม่"; else -> "เข้าสู่ระบบ" }
+    var code by remember { mutableStateOf("") }
     var username by rememberSaveable { mutableStateOf("") }
     var password by remember { mutableStateOf("") } // never written to the saved state
     var busy by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
-    val ready = !busy && username.length >= 3 && password.length >= (if (new) 8 else 1)
+    val ready = !busy && username.length >= 3 && password.length >= (if (new) 8 else 1) && (mode != "recover" || code.length >= 20)
 
     fun go() {
         if (!ready) return
@@ -172,7 +205,7 @@ private fun SignIn() {
             busy = true
             error = null
             try {
-                Me.enter(if (new) "signUp" else "signIn", username, password)
+                Me.enter(mode, username, password, code)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -184,29 +217,37 @@ private fun SignIn() {
     }
 
     Text("Waku", fontSize = 40.sp, lineHeight = 48.sp, fontWeight = FontWeight.Black, color = Accent, modifier = Modifier.padding(top = 32.dp))
-    Text(if (new) "สร้างบัญชี" else "เข้าสู่ระบบ", fontSize = 24.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(top = 28.dp))
-    Text("ซิงก์รายการและประวัติการดูทุกอุปกรณ์", color = Muted, fontSize = 14.sp, modifier = Modifier.padding(top = 4.dp, bottom = 24.dp))
+    Text(name, fontSize = 24.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(top = 28.dp))
+    Text(if (mode == "recover") "ใช้รหัสกู้คืนที่ได้รับเมื่อสร้างบัญชี" else "ซิงก์รายการและประวัติการดูทุกอุปกรณ์", color = Muted, fontSize = 14.sp, modifier = Modifier.padding(top = 4.dp, bottom = 24.dp))
     OutlinedTextField(
         username, { username = it.filter { c -> c in 'a'..'z' || c in 'A'..'Z' || c in '0'..'9' || c == '_' }.take(20) },
-        Modifier.fillMaxWidth().semantics { contentType = if (new) ContentType.NewUsername else ContentType.Username }, singleLine = true, label = { Text("ชื่อผู้ใช้") },
-        supportingText = if (new) ({ Text("3-20 ตัวอักษร ใช้ a-z, 0-9 และ _") }) else null,
+        Modifier.fillMaxWidth().semantics { contentType = if (mode == "signUp") ContentType.NewUsername else ContentType.Username }, singleLine = true, label = { Text("ชื่อผู้ใช้") },
+        supportingText = if (mode == "signUp") ({ Text("3-20 ตัวอักษร ใช้ a-z, 0-9 และ _") }) else null,
         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Ascii, autoCorrectEnabled = false, imeAction = ImeAction.Next),
     )
     Spacer(Modifier.height(8.dp))
-    PasswordField(password, "รหัสผ่าน", new, ::go, if (new) "อย่างน้อย 8 ตัวอักษร" else null) { password = it.take(128) }
+    if (mode == "recover") {
+        OutlinedTextField(
+            code, { code = it.take(40) }, Modifier.fillMaxWidth(), singleLine = true, label = { Text("รหัสกู้คืน") }, placeholder = { Text("XXXXX-XXXXX-XXXXX-XXXXX") },
+            keyboardOptions = KeyboardOptions(KeyboardCapitalization.Characters, autoCorrectEnabled = false, keyboardType = KeyboardType.Ascii, imeAction = ImeAction.Next),
+        )
+        Spacer(Modifier.height(8.dp))
+    }
+    PasswordField(password, if (mode == "recover") "รหัสผ่านใหม่" else "รหัสผ่าน", new, ::go, if (new) "อย่างน้อย 8 ตัวอักษร" else null) { password = it.take(128) }
     error?.let { Text(it, color = MaterialTheme.colorScheme.error, fontSize = 14.sp, modifier = Modifier.fillMaxWidth().padding(top = 8.dp)) }
     Button(::go, Modifier.fillMaxWidth().padding(top = 16.dp).height(54.dp), enabled = ready) {
-        if (busy) CircularProgressIndicator(Modifier.size(22.dp), strokeWidth = 2.dp) else Text(if (new) "สร้างบัญชี" else "เข้าสู่ระบบ", fontSize = 16.sp)
+        if (busy) CircularProgressIndicator(Modifier.size(22.dp), strokeWidth = 2.dp) else Text(name, fontSize = 16.sp)
     }
-    if (new) Text("โปรดจำรหัสผ่านให้ดี หากลืมจะไม่สามารถกู้คืนบัญชีได้", color = Muted, fontSize = 13.sp, lineHeight = 19.sp, textAlign = TextAlign.Center, modifier = Modifier.padding(top = 12.dp))
+    if (mode == "recover") Text("อุปกรณ์อื่นทั้งหมดจะออกจากระบบ", color = Muted, fontSize = 13.sp, modifier = Modifier.padding(top = 12.dp))
+    if (!new) TextButton({ mode = "recover"; password = ""; error = null }, Modifier.padding(top = 4.dp), enabled = !busy) { Text("ลืมรหัสผ่าน?") }
     Row(Modifier.padding(top = 12.dp), verticalAlignment = Alignment.CenterVertically) {
-        Text(if (new) "มีบัญชีอยู่แล้ว?" else "ยังไม่มีบัญชี?", color = Muted, fontSize = 14.sp)
-        TextButton({ new = !new; error = null }, enabled = !busy) { Text(if (new) "เข้าสู่ระบบ" else "สมัครสมาชิก") }
+        if (mode != "recover") Text(if (new) "มีบัญชีอยู่แล้ว?" else "ยังไม่มีบัญชี?", color = Muted, fontSize = 14.sp)
+        TextButton({ mode = if (new) "signIn" else "signUp"; error = null }, enabled = !busy) { Text(if (new) "เข้าสู่ระบบ" else "สมัครสมาชิก") }
     }
 }
 
 @Composable
-private fun Profile(me: JSONObject) {
+private fun Profile(me: JSONObject, nav: Nav) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var dialog by remember { mutableStateOf<String?>(null) }
@@ -251,14 +292,18 @@ private fun Profile(me: JSONObject) {
     }
 
     Group(null) {
+        Item(Icons.Outlined.Group, "เพื่อน", Pals.news.takeIf { it > 0 }?.let { "รายการใหม่ $it รายการ" }) { nav.go(Route.Friends) }
+        Item(Icons.Outlined.BarChart, "สรุปการดู", null) { nav.go(Route.Summary) }
         val at = me.optLong("synced")
-        val last = if (at == 0L) "ยังไม่ได้ซิงก์" else "ล่าสุด " + Instant.ofEpochSecond(at).atZone(ZoneId.systemDefault()).format(DateTimeFormatter.ofPattern("d MMM HH:mm", Locale.forLanguageTag("th")))
+        val last = if (at == 0L) "ยังไม่ได้ซิงก์" else "ล่าสุด " + day(at)
         Item(Icons.Outlined.Sync, "ซิงก์ข้อมูล", if (Me.syncing) "กำลังซิงก์…" else Me.problem ?: last, !Me.syncing) { scope.launch { Me.sync() } }
     }
     Group(null) {
         Item(Icons.Outlined.Badge, "ชื่อที่แสดง", me.getString("name")) { dialog = "name" }
         if (me.str("picture") != null) Item(Icons.Outlined.HideImage, "ลบรูปโปรไฟล์", null, !busy) { picture(null) }
         Item(Icons.Outlined.Key, "เปลี่ยนรหัสผ่าน", null) { dialog = "password" }
+        Item(Icons.Outlined.LockReset, "รหัสกู้คืนบัญชี", if (me.optBoolean("recovery")) "สร้างแล้ว" else "ยังไม่ได้สร้าง หากลืมรหัสผ่านจะกู้คืนบัญชีไม่ได้") { dialog = "recovery" }
+        Item(Icons.Outlined.Devices, "อุปกรณ์ที่เข้าสู่ระบบ", null) { nav.go(Route.Devices) }
     }
     Group(null) {
         Item(Icons.AutoMirrored.Outlined.Logout, "ออกจากระบบ", null) { dialog = "out" }
@@ -282,6 +327,13 @@ private fun Profile(me: JSONObject) {
                 Text("อุปกรณ์อื่นทั้งหมดจะออกจากระบบ", color = Muted, fontSize = 13.sp)
             }
         }
+        "recovery" -> {
+            var password by remember { mutableStateOf("") }
+            Ask("สร้างรหัสกู้คืน", "สร้าง", password.isNotEmpty(), close, { Me.code = Core.ask("newRecovery", "password" to password) as String; Me.refresh() }) {
+                if (me.optBoolean("recovery")) Text("รหัสกู้คืนเดิมจะใช้ไม่ได้อีก")
+                PasswordField(password, "รหัสผ่าน", false, {}) { password = it.take(128) }
+            }
+        }
         "out" -> Ask("ออกจากระบบ?", "ออกจากระบบ", true, close, { Me.sync(); Me.ask("signOut") }) { Text("รายการและประวัติในอุปกรณ์นี้จะยังคงอยู่") }
         "delete" -> {
             var password by remember { mutableStateOf("") }
@@ -293,9 +345,44 @@ private fun Profile(me: JSONObject) {
     }
 }
 
+/** Where the account is signed in; each can be signed out from here. */
+@Composable
+fun DevicesScreen(nav: Nav) {
+    var list by remember { mutableStateOf<List<JSONObject>?>(null) }
+    var error by remember { mutableStateOf<String?>(null) }
+    var out by remember { mutableStateOf<JSONObject?>(null) } // to sign out; empty: all the others
+    LaunchedEffect(Unit) { try { list = Core.list("devices") } catch (e: CancellationException) { throw e } catch (e: Exception) { error = e.message } }
+    Column(Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding()) {
+        Row(Modifier.padding(vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+            IconButton({ nav.back() }) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "กลับ") }
+            Text("อุปกรณ์ที่เข้าสู่ระบบ", fontSize = 22.sp, fontWeight = FontWeight.Bold)
+        }
+        Column(Modifier.verticalScroll(rememberScrollState()).padding(start = 16.dp, end = 16.dp, bottom = 32.dp).animateContentSize()) {
+            error?.let { Text(it, color = Muted, modifier = Modifier.padding(8.dp)) }
+            if (list == null && error == null) Box(Modifier.fillMaxWidth().padding(48.dp), contentAlignment = Alignment.Center) { CircularProgressIndicator() }
+            val (here, others) = list.orEmpty().partition { it.getBoolean("here") }
+            fun icon(d: JSONObject) = if (d.getString("name").endsWith(" PC")) Icons.Outlined.Computer else if (d.getString("name").isEmpty()) Icons.Outlined.Devices else Icons.Outlined.Smartphone
+            if (here.isNotEmpty()) Group("อุปกรณ์นี้") { here.forEach { Item(icon(it), it.getString("name"), null, false) {} } }
+            if (others.isNotEmpty()) Group("อุปกรณ์อื่น") {
+                others.forEach { d ->
+                    Item(icon(d), d.getString("name").ifEmpty { "ไม่ทราบชื่ออุปกรณ์" }, "ใช้ล่าสุด " + day(d.getLong("used"))) { out = d }
+                }
+                if (others.size > 1) Item(Icons.AutoMirrored.Outlined.Logout, "ออกจากระบบอุปกรณ์อื่นทั้งหมด", null, color = MaterialTheme.colorScheme.error) { out = JSONObject() }
+            }
+        }
+    }
+    out?.let { d ->
+        val name = d.optString("name").ifEmpty { if (d.has("id")) "อุปกรณ์นี้" else "อุปกรณ์อื่นทั้งหมด" }
+        Ask("ออกจากระบบ?", "ออกจากระบบ", true, { out = null }, { list = Core.list("signOutDevice", "id" to d.str("id")) }) { Text("$name จะต้องเข้าสู่ระบบใหม่เพื่อซิงก์ข้อมูล") }
+    }
+}
+
+/** 5 ม.ค. 14:30 */
+private fun day(seconds: Long) = Instant.ofEpochSecond(seconds).atZone(ZoneId.systemDefault()).format(DateTimeFormatter.ofPattern("d MMM HH:mm", Locale.forLanguageTag("th")))
+
 /** A dialog that stays open, and says why, when its request fails. */
 @Composable
-private fun Ask(title: String, action: String, ready: Boolean, close: () -> Unit, run: suspend () -> Unit, content: @Composable ColumnScope.() -> Unit) {
+fun Ask(title: String, action: String, ready: Boolean, close: () -> Unit, run: suspend () -> Unit, content: @Composable ColumnScope.() -> Unit) {
     val scope = rememberCoroutineScope()
     var busy by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }

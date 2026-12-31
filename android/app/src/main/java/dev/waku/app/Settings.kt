@@ -204,7 +204,7 @@ fun Item(icon: ImageVector, title: String, detail: String?, enabled: Boolean = t
     Label(icon, title, detail, Modifier.fillMaxWidth().clickable(enabled, onClick = onClick).heightIn(min = 56.dp).padding(16.dp, 10.dp), color)
 
 @Composable
-private fun Toggle(icon: ImageVector, title: String, detail: String?, on: Boolean, set: (Boolean) -> Unit) {
+fun Toggle(icon: ImageVector, title: String, detail: String?, on: Boolean, set: (Boolean) -> Unit) {
     Row(Modifier.fillMaxWidth().toggleable(on, role = Role.Switch, onValueChange = set).heightIn(min = 56.dp).padding(16.dp, 6.dp), verticalAlignment = Alignment.CenterVertically) {
         Label(icon, title, detail, Modifier.weight(1f).padding(end = 12.dp))
         Switch(on, null, thumbContent = if (on) ({ Icon(Icons.Default.Check, null, Modifier.size(16.dp)) }) else null)

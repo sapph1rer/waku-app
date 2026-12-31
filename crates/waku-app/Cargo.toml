@@ -1,6 +1,6 @@
 [package]
 name = "waku-app"
-version = "0.7.0"
+version = "0.8.0"
 edition = "2024"
 
 [dependencies]
@@ -14,11 +14,7 @@ egui = "0.36"
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls", "gzip"] }
 aes = "0.8"
 arboard = "3.7"
-aes-gcm = "0.10"
-pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
 sha2 = "0.10"
-getrandom = "0.2"
-base64 = "0.22"
 zip = { version = "2", default-features = false, features = ["deflate"] }
 cbc = "0.1"
 serde = { version = "1", features = ["derive"] }
