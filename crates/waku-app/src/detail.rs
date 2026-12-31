@@ -1,5 +1,5 @@
 //! Title page in the style of the reference: full-bleed hero with backdrop art,
-//! tabs, a season column on the left and episode cards on the right.
+//! tabs, and the episode cards under a season menu.
 
 use crate::app::{Alts, Tab, WakuApp};
 use crate::i18n::{self, tr};
@@ -7,7 +7,7 @@ use crate::theme::*;
 use crate::trf;
 use crate::widgets::{self, EpCard, Mark, backdrop, badge, episode_card};
 use egui::{
-    Color32, CornerRadius, CursorIcon, Frame, Margin, Rect, RichText, Sense, Stroke, Ui, pos2, vec2,
+    Color32, CornerRadius, CursorIcon, Frame, Margin, Rect, RichText, Sense, Ui, pos2, vec2,
 };
 use egui_phosphor::regular as icon;
 use waku_core::meta::AnimeMeta;
@@ -62,7 +62,7 @@ impl WakuApp {
             .or(card.poster.clone());
         // AniList data for this series (cover, banner, titles, episode names)
         let m: Option<AnimeMeta> = self.meta_of(&card.url, &card.title).cloned();
-        let fetching = self.meta_pending.contains(&card.url);
+        let fetching = self.meta_pending.contains(&card.url) || self.meta_opened.contains(&card.url);
         let cover = m
             .as_ref()
             .and_then(|m| m.cover_url.clone())
@@ -562,8 +562,6 @@ impl WakuApp {
         let season = sel
             .filter(|s| seasons.iter().any(|x| x.0 == *s))
             .unwrap_or(seasons[0].0);
-        let names = self.season_names(m, &seasons.iter().map(|x| x.0).collect::<Vec<_>>());
-        let row_h = if names.is_empty() { 62.0 } else { 80.0 };
         let src_name = self.source_name(&d.source);
         let sub = if track { i18n::tag("Dub") } else { i18n::tag("Sub") };
         // the episode the user watched last: exact URL first, else same number on the same track
@@ -575,84 +573,13 @@ impl WakuApp {
                 .map(|e| e.url.clone())
         });
 
-        // the season column's panel runs down beside the whole episode list (drawn once its height is known)
-        let col_w = 220.0;
-        let bg = ui.painter().add(egui::Shape::Noop);
-        let row = ui.horizontal_top(|ui| {
-            // season column
-            ui.allocate_ui_with_layout(
-                vec2(col_w, 10.0),
-                egui::Layout::top_down(egui::Align::Min),
-                |ui| {
-                    ui.set_width(col_w);
-                    Frame::new()
-                        .corner_radius(CornerRadius::same(8))
-                        .show(ui, |ui| {
-                            ui.set_width(col_w);
-                            for (i, (s, n)) in seasons.iter().enumerate() {
-                                let (r, resp) =
-                                    ui.allocate_exact_size(vec2(col_w, row_h), Sense::click());
-                                let active = *s == season;
-                                let p = ui.painter();
-                                if active {
-                                    p.rect_filled(r, CornerRadius::same(8), SELECT);
-                                    p.rect_filled(
-                                        Rect::from_min_size(r.min, vec2(3.0, r.height())),
-                                        CornerRadius::ZERO,
-                                        ACCENT,
-                                    );
-                                } else if resp.hovered() {
-                                    p.rect_filled(r, CornerRadius::same(8), PANEL);
-                                }
-                                let sn = trf!("Season {s}", "ซีซั่น {s}");
-                                let en = trf!("{n} Episodes", "{n} ตอน");
-                                p.text(
-                                    r.min + vec2(18.0, 20.0),
-                                    egui::Align2::LEFT_CENTER,
-                                    sn,
-                                    bold(15.0),
-                                    TEXT,
-                                );
-                                let mut y = 42.0;
-                                if let Some(n) = names.get(s) {
-                                    // the season's own name (from AniList), cut to the column
-                                    let g = p.layout(n.clone(), regular(13.0), if active { ACCENT_HI } else { TEXT }, col_w - 30.0);
-                                    let g = if g.rows.len() > 1 {
-                                        let mut cut: String = n.chars().take(26).collect();
-                                        cut.push('…');
-                                        p.layout_no_wrap(cut, regular(13.0), if active { ACCENT_HI } else { TEXT })
-                                    } else {
-                                        g
-                                    };
-                                    p.galley(r.min + vec2(18.0, 33.0), g, TEXT);
-                                    y = 62.0;
-                                }
-                                p.text(
-                                    r.min + vec2(18.0, y),
-                                    egui::Align2::LEFT_CENTER,
-                                    en,
-                                    regular(12.5),
-                                    MUTED,
-                                );
-                                if i + 1 < seasons.len() && !active {
-                                    p.hline(
-                                        r.min.x + 12.0..=r.max.x - 12.0,
-                                        r.max.y,
-                                        Stroke::new(1.0, LINE),
-                                    );
-                                }
-                                if resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
-                                    *act = Some(Act::Season(*s));
-                                }
-                            }
-                        });
-                },
-            );
-            ui.add_space(18.0);
-
             // episode cards
             ui.vertical(|ui| {
                 ui.horizontal(|ui| {
+                    let on_page: Vec<u32> = seasons.iter().map(|x| x.0).collect();
+                    if let Some(n) = self.season_menu(ui, m, self.mgr.is_adult(&d.source), &on_page, season) {
+                        *act = Some(Act::Season(n));
+                    }
                     if both {
                         let labels = [i18n::tag("Sub"), i18n::tag("Dub")];
                         let cur = usize::from(track);
@@ -765,9 +692,6 @@ impl WakuApp {
                     };
                 }
             });
-        });
-        let r = row.response.rect;
-        ui.painter().set(bg, egui::Shape::rect_filled(Rect::from_min_size(r.min, vec2(col_w, r.height().max(62.0))), CornerRadius::same(8), BAR));
     }
 
     fn details_tab(

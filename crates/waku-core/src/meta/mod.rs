@@ -11,6 +11,8 @@ pub mod aniskip;
 pub mod tracemoe;
 pub mod jikan;
 pub mod kitsu;
+pub mod parts;
+pub mod recommend;
 
 use crate::http::Http;
 use crate::profile::config_dir;
@@ -485,7 +487,7 @@ pub fn parse_anilist_id(s: &str) -> Option<u64> {
 /// then AniList's own streaming episodes. Failures are kept as notes; the show data stays.
 pub fn enrich(http: &Http, mut m: AnimeMeta) -> AnimeMeta {
     // ani.zip and Kitsu side by side (each a few hundred ms); Jikan only when neither has titles, and not at all
-    // once it has failed to answer in this session (on some networks it never connects: 10 s lost each time)
+    // once it has failed to answer in this session (on some networks it never connects)
     let (anilist, mal, kitsu_known) = (m.anilist_id, m.mal_id, m.kitsu_id.clone());
     let (az, (kid, kitsu_eps, mut notes)) = std::thread::scope(|sc| {
         let az = sc.spawn(|| anizip::episodes(http, anilist, mal));
@@ -520,11 +522,11 @@ pub fn enrich(http: &Http, mut m: AnimeMeta) -> AnimeMeta {
     if !has_titles(&az_eps) && !has_titles(&kitsu_eps) && !JIKAN_DOWN.load(std::sync::atomic::Ordering::Relaxed)
         && let Some(mal) = m.mal_id
     {
-        match jikan::episodes(http, mal) {
+        match jikan::reachable().and_then(|_| jikan::episodes(http, mal)) {
             Ok(v) => jk = v,
             Err(e) => {
                 let msg = format!("{e:#}");
-                if msg.contains("timed out") || msg.contains("Connect") {
+                if msg.contains("timed out") || msg.contains("onnect") {
                     JIKAN_DOWN.store(true, std::sync::atomic::Ordering::Relaxed);
                 }
                 notes.push(format!("Jikan: {msg}"));

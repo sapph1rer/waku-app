@@ -108,48 +108,68 @@ pub struct OrderItem {
 const REL_FIELDS: &str = "relations { edges { relationType node { id type format startDate { year month day } } } }";
 
 /// The whole franchise around `id` (prequels, sequels, movies, OVAs, side stories), in air-date order.
+/// Asked one step of relations at a time, everything of a step in one request.
 pub fn watch_order(http: &Http, id: u64) -> Result<Vec<OrderItem>> {
-    use std::collections::{HashMap, VecDeque};
-    let q = format!("query ($id: Int) {{ Media(id: $id, type: ANIME) {{ {FIELDS} {REL_FIELDS} }} }}");
+    use std::collections::HashMap;
+    let q = format!("query ($ids: [Int]) {{ Page(perPage: 50) {{ media(id_in: $ids, type: ANIME) {{ {FIELDS} {REL_FIELDS} }} }} }}");
     let mut seen: HashMap<u64, (AnimeMeta, String, bool)> = HashMap::new();
-    let mut queue: VecDeque<(u64, String, bool)> = VecDeque::from([(id, "SOURCE".to_string(), true)]);
-    let mut asked = 0;
-    while let Some((cur, rel, main)) = queue.pop_front() {
-        if seen.contains_key(&cur) {
-            continue;
+    let mut step: Vec<(u64, String, bool)> = vec![(id, "SOURCE".to_string(), true)];
+    // long franchises: this many steps and titles are enough for a list
+    for _ in 0..16 {
+        step.truncate(50);
+        if step.is_empty() || seen.len() >= 60 {
+            break;
         }
-        if asked >= 16 {
-            break; // long franchises: enough for a list (AniList allows ~90 requests a minute)
-        }
-        asked += 1;
-        let v = post(http, &q, json!({ "id": cur }))?;
-        let Some(m) = v.pointer("/data/Media") else { continue };
-        let meta = parse_media(m);
-        seen.insert(cur, (meta, rel.clone(), main));
-        for e in m.pointer("/relations/edges").and_then(|x| x.as_array()).into_iter().flatten() {
-            let rt = e["relationType"].as_str().unwrap_or("");
-            let node = &e["node"];
-            if node["type"].as_str() != Some("ANIME") {
-                continue;
-            }
-            let Some(nid) = node["id"].as_u64() else { continue };
-            if seen.contains_key(&nid) {
-                continue;
-            }
-            let fmt = node["format"].as_str().unwrap_or("");
-            // follow the story: prequels / sequels everywhere, side stories and the parent from the main line
-            let (follow, is_main) = match rt {
-                "PREQUEL" | "SEQUEL" => (true, main && matches!(fmt, "TV" | "TV_SHORT" | "MOVIE" | "ONA")),
-                "PARENT" | "SIDE_STORY" | "ALTERNATIVE" | "SPIN_OFF" if main => (rt != "SPIN_OFF" || fmt == "MOVIE", false),
-                _ => (false, false),
-            };
-            if follow && fmt != "MUSIC" {
-                queue.push_back((nid, rt.to_string(), is_main));
+        let ids: Vec<u64> = step.iter().map(|x| x.0).collect();
+        let v = post(http, &q, json!({ "ids": ids }))?;
+        let media: HashMap<u64, &Value> = v.pointer("/data/Page/media").and_then(|x| x.as_array()).into_iter().flatten().filter_map(|m| Some((m["id"].as_u64()?, m))).collect();
+        let mut next: Vec<(u64, String, bool)> = Vec::new();
+        for (cur, rel, main) in std::mem::take(&mut step) {
+            let Some(m) = media.get(&cur) else { continue };
+            seen.insert(cur, (parse_media(m), rel, main));
+            for e in m.pointer("/relations/edges").and_then(|x| x.as_array()).into_iter().flatten() {
+                let rt = e["relationType"].as_str().unwrap_or("");
+                let node = &e["node"];
+                if node["type"].as_str() != Some("ANIME") {
+                    continue;
+                }
+                let Some(nid) = node["id"].as_u64() else { continue };
+                let fmt = node["format"].as_str().unwrap_or("");
+                // follow the story: prequels / sequels everywhere, side stories and the parent from the main line
+                let (follow, is_main) = match rt {
+                    "PREQUEL" | "SEQUEL" => (true, main && matches!(fmt, "TV" | "TV_SHORT" | "MOVIE" | "ONA")),
+                    "PARENT" | "SIDE_STORY" | "ALTERNATIVE" | "SPIN_OFF" if main => (rt != "SPIN_OFF" || fmt == "MOVIE", false),
+                    _ => (false, false),
+                };
+                if follow && fmt != "MUSIC" && !next.iter().any(|x| x.0 == nid) {
+                    next.push((nid, rt.to_string(), is_main));
+                }
             }
         }
+        next.retain(|x| !seen.contains_key(&x.0));
+        step = next;
     }
     let mut out: Vec<OrderItem> = seen.into_values().map(|(meta, relation, main)| OrderItem { meta, relation, main }).collect();
-    out.sort_by_key(|x| (x.meta.start.unwrap_or(u32::MAX), x.meta.anilist_id.unwrap_or(0)));
+    out.sort_by_key(|x| (x.meta.start.filter(|s| *s > 0).unwrap_or(u32::MAX), x.meta.anilist_id.unwrap_or(0)));
+    Ok(out)
+}
+
+/// What AniList's users recommend to who liked these shows: (show it was recommended for, how strongly, what).
+pub fn recommendations(http: &Http, ids: &[u64]) -> Result<Vec<(u64, f32, AnimeMeta)>> {
+    let q = format!(
+        "query ($ids: [Int]) {{ Page(perPage: 25) {{ media(id_in: $ids, type: ANIME) {{ id recommendations(sort: RATING_DESC, perPage: 10) \
+         {{ nodes {{ rating mediaRecommendation {{ type {FIELDS} }} }} }} }} }} }}"
+    );
+    let v = post(http, &q, json!({ "ids": ids }))?;
+    let mut out = Vec::new();
+    for m in v.pointer("/data/Page/media").and_then(|x| x.as_array()).into_iter().flatten() {
+        let nodes = || m.pointer("/recommendations/nodes").and_then(|x| x.as_array()).into_iter().flatten();
+        let rating = |n: &Value| n["rating"].as_f64().unwrap_or(0.0).max(0.0) as f32;
+        let top = nodes().map(rating).fold(1.0, f32::max);
+        for n in nodes().filter(|n| rating(n) > 0.0 && n.pointer("/mediaRecommendation/type").and_then(|t| t.as_str()) == Some("ANIME")) {
+            out.push((m["id"].as_u64().unwrap_or(0), rating(n) / top, parse_media(&n["mediaRecommendation"])));
+        }
+    }
     Ok(out)
 }
 

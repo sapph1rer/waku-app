@@ -20,7 +20,12 @@ pub struct ListUi {
     group: Option<String>,
     naming: Option<Naming>,
     deleting: bool,
+    /// the show drawn from "Plan to watch"
+    drawn: Option<AnimeCard>,
 }
+
+/// What to watch next, and the shows that were looked up for it.
+pub type Recommended = (Vec<waku_core::meta::AnimeMeta>, Vec<(String, String, waku_core::meta::AnimeMeta)>);
 
 /// The dialog that names a group.
 struct Naming {
@@ -47,9 +52,18 @@ fn newest(d: &AnimeDetail) -> u32 {
 
 impl WakuApp {
     pub fn my_list_page(&mut self, ui: &mut Ui) {
-        ui.label(RichText::new(tr("My List", "รายการ")).font(bold(28.0)));
-        ui.add_space(12.0);
         let all: Vec<_> = self.lib.my_list.iter().filter(|c| self.shown_source(&c.source)).cloned().collect();
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(tr("My List", "รายการ")).font(bold(28.0)));
+            if all.iter().any(|c| self.lib.status(&c.url) == "plan") {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if widgets::outline_button(ui, &format!("{}  {}", icon::SHUFFLE, tr("Pick for me", "สุ่มเรื่อง"))).clicked() {
+                        self.draw_planned();
+                    }
+                });
+            }
+        });
+        ui.add_space(12.0);
         if all.is_empty() {
             return widgets::empty(ui, icon::BOOKMARK_SIMPLE, tr("Your list is empty", "ยังไม่มีรายการ"));
         }
@@ -138,7 +152,73 @@ impl WakuApp {
         self.list_ui.naming = Some(Naming { old: old.into(), text: old.into(), url: url.map(String::from) });
     }
 
+    /// A show of "Plan to watch" by chance, another one than now when there is one.
+    fn draw_planned(&mut self) {
+        let now = self.list_ui.drawn.take().map(|c| c.url);
+        let mut plan: Vec<AnimeCard> = self.lib.my_list.iter().filter(|c| self.shown_source(&c.source) && self.lib.status(&c.url) == "plan").cloned().collect();
+        if plan.len() > 1 {
+            plan.retain(|c| Some(&c.url) != now.as_ref());
+        }
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.subsec_nanos() as usize / 100);
+        self.list_ui.drawn = (!plan.is_empty()).then(|| plan.swap_remove(nanos % plan.len()));
+    }
+
+    /// Home's recommendations: at start, once something was watched, and every six hours.
+    pub fn find_recommended(&mut self) {
+        if self.recommended_at.is_some_and(|at| at.elapsed().as_secs() < 6 * 3600) {
+            return;
+        }
+        let shows = self.lib.known_shows(|s| self.mgr.is_adult(s));
+        if shows.is_empty() {
+            return;
+        }
+        self.recommended_at = Some(std::time::Instant::now());
+        let shows = shows.into_iter().map(|(u, t)| { let m = self.meta.get(&u, &t).cloned(); (u, t, m) }).collect();
+        self.spawn(move |m| Msg::Recommended(waku_core::meta::recommend::recommend(m.http(), shows).map_err(|e| format!("{e:#}"))));
+    }
+
+    /// (a failure keeps what is shown: the row is an extra)
+    pub fn on_recommended(&mut self, r: Result<Recommended, String>) {
+        let Ok((list, looked_up)) = r else { return };
+        self.recommended = list;
+        if !looked_up.is_empty() {
+            looked_up.into_iter().for_each(|(u, t, m)| self.meta.set(&u, &t, m));
+            self.meta.save();
+        }
+    }
+
     pub fn group_modals(&mut self, ctx: &egui::Context) {
+        if let Some(c) = self.list_ui.drawn.clone() {
+            let (mut open, mut again) = (false, false);
+            let (view, referer) = (self.card_view(&c), self.referer(&c.source));
+            let several = self.lib.my_list.iter().filter(|c| self.shown_source(&c.source) && self.lib.status(&c.url) == "plan").count() > 1;
+            let away = modal(ctx, "drawn", |ui| {
+                ui.vertical_centered(|ui| {
+                    ui.label(RichText::new(tr("Pick for me", "สุ่มเรื่อง")).font(bold(18.0)));
+                    ui.add_space(12.0);
+                    let (r, _) = ui.allocate_exact_size(vec2(180.0, 257.0), egui::Sense::hover());
+                    match view.poster.as_deref().and_then(|u| self.images.get(u, &referer)) {
+                        Some(t) => egui::Image::new(t).corner_radius(CornerRadius::same(12)).paint_at(ui, r),
+                        None => _ = ui.painter().rect_filled(r, CornerRadius::same(12), PANEL_HI),
+                    }
+                    ui.add_space(10.0);
+                    ui.label(RichText::new(&view.title).font(bold(16.0)));
+                });
+                ui.add_space(14.0);
+                ui.horizontal(|ui| {
+                    open = widgets::primary_button(ui, tr("Open", "เปิด")).clicked();
+                    again = several && widgets::outline_button(ui, tr("Pick again", "สุ่มใหม่")).clicked();
+                });
+            });
+            if again {
+                self.draw_planned();
+            } else if open || away {
+                self.list_ui.drawn = None;
+            }
+            if open {
+                self.open(&c);
+            }
+        }
         if let Some(mut n) = self.list_ui.naming.take() {
             let (mut done, mut cancel) = (false, false);
             let taken = n.text.trim() != n.old && self.lib.groups().iter().any(|g| g.0 == n.text.trim());

@@ -63,6 +63,7 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -88,7 +89,7 @@ sealed interface Route {
     data object Friends : Route
     data object Party : Route
     class Search(val query: String, val fallback: String? = null) : Route // not data: each visit starts fresh
-    data class Detail(val card: JSONObject, val from: String? = null) : Route // from: the poster it opened from
+    data class Detail(val card: JSONObject, val from: String? = null, val season: Int = -1) : Route // from: the poster it opened from
     data class Play(val detail: JSONObject, val episodes: List<JSONObject>, val index: Int, val from: Long = -1) : Route // from: ms, -1 = where it was left
 }
 
@@ -133,6 +134,7 @@ fun WakuApp() {
         if (card != null) nav.open(card) else Toast.makeText(context, "เปิดลิงก์นี้ไม่ได้", Toast.LENGTH_LONG).show()
         Share.pending = null
     }
+    LaunchedEffect(Pals.opened) { if (Pals.opened) { if (nav.stack.last() != Route.Friends) nav.go(Route.Friends); Pals.opened = false } }
     // the watch party went to another show
     LaunchedEffect(Party.pending) {
         val act = Party.pending ?: return@LaunchedEffect
@@ -142,9 +144,9 @@ fun WakuApp() {
     UpdateDialog()
     // every time the app is opened, also from the recent apps: is there a newer release? (quietly: offline is not an error here)
     val scope = rememberCoroutineScope()
-    LifecycleEventEffect(Lifecycle.Event.ON_START) { scope.launch { runCatching { Updates.onOpen(context) } } }
+    LifecycleEventEffect(Lifecycle.Event.ON_START) { Updates.visible = true; scope.launch { runCatching { Updates.onOpen(context) } } }
     // the other devices: when the app is opened or left, after the player, and every five minutes in between
-    LifecycleEventEffect(Lifecycle.Event.ON_STOP) { Me.syncLater() }
+    LifecycleEventEffect(Lifecycle.Event.ON_STOP) { Updates.visible = false; Me.syncLater() }
     val playing = nav.stack.last() is Route.Play
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     LaunchedEffect(playing) {
@@ -181,7 +183,7 @@ fun WakuApp() {
                 Route.Friends -> FriendsScreen(nav)
                 Route.Party -> PartyScreen(nav)
                 is Route.Search -> SearchScreen(nav, route)
-                is Route.Detail -> DetailScreen(nav, route.card, route.from)
+                is Route.Detail -> DetailScreen(nav, route.card, route.from, route.season)
                 is Route.Play -> PlayerScreen(nav, route)
             }
         } }
@@ -289,6 +291,16 @@ private fun Home(nav: Nav) {
                     PosterCard(c.getString("title"), c.str("poster"), Modifier.width(card).animateItem(), "ตอน $ep ใหม่", key) { nav.open(c, key) }
                 }
             }
+        }
+        // (nothing to go by: no row; the first show watched brings it)
+        if (Lib.history.isNotEmpty() || Lib.myList.isNotEmpty()) item("recommended") {
+            val shows = load("recommended") { Core.list("recommend") }.value?.getOrNull()
+            if (!shows.isNullOrEmpty()) Column { Section("แนะนำสำหรับคุณ") {
+                itemsIndexed(shows) { i, m ->
+                    val title = m.str("title_english") ?: m.str("title_romaji") ?: ""
+                    PosterCard(title, m.str("cover_url"), Modifier.width(card).appear(i), m.optInt("score").takeIf { it > 0 }?.let { "★ %.1f".format(it / 10.0) }) { nav.find(title, m.str("title_romaji")) }
+                }
+            } }
         }
         items(list, key = { it.getString("id") }) { s ->
             val id = s.getString("id")
@@ -637,6 +649,21 @@ private fun MyList(nav: Nav) {
     val group = picked?.takeIf { it in groups }
     val inside = group?.let { Groups.urls(it) }
     val shown = Lib.myList.filter { (filter == "" || ListStatus.get(it.getString("url")) == filter) && (inside == null || it.getString("url") in inside) }
+    val planned = Lib.myList.filter { ListStatus.get(it.getString("url")) == "plan" }
+    var drawn by remember { mutableStateOf<JSONObject?>(null) }
+    drawn?.let { c ->
+        AlertDialog(
+            { drawn = null }, title = { Text("สุ่มเรื่อง") },
+            text = {
+                Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
+                    Poster(c.str("poster"), Modifier.width(170.dp).aspectRatio(0.7f).clip(RoundedCornerShape(16.dp)))
+                    Text(c.getString("title"), Modifier.padding(top = 14.dp), fontSize = 16.sp, lineHeight = 23.sp, fontWeight = FontWeight.SemiBold, textAlign = TextAlign.Center, maxLines = 3, overflow = TextOverflow.Ellipsis)
+                }
+            },
+            confirmButton = { TextButton({ drawn = null; nav.open(c) }) { Text("เปิด") } },
+            dismissButton = if (planned.size > 1) ({ TextButton({ drawn = planned.filter { it.getString("url") != c.getString("url") }.random() }) { Text("สุ่มใหม่") } }) else null,
+        )
+    }
     Column {
         LazyRow(contentPadding = PaddingValues(horizontal = 16.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             items(listOf("" to "ทั้งหมด") + ListStatus.all) { (v, name) ->
@@ -649,6 +676,7 @@ private fun MyList(nav: Nav) {
                 val urls = Groups.urls(g)
                 FilterChip(g == group, { picked = if (g == group) null else g }, { Text("$g ${Lib.myList.count { it.getString("url") in urls }}") }, leadingIcon = { Icon(Icons.Outlined.Folder, null, Modifier.size(18.dp)) })
             }
+            if (planned.isNotEmpty()) item { AssistChip({ drawn = planned.random() }, { Text("สุ่มเรื่อง") }, leadingIcon = { Icon(Icons.Default.Shuffle, null, Modifier.size(18.dp)) }) }
             item { AssistChip({ naming = "" }, { Text("สร้างกลุ่ม") }, leadingIcon = { Icon(Icons.Default.Add, null, Modifier.size(18.dp)) }) }
         }
         if (group != null) Row(Modifier.padding(horizontal = 8.dp)) {
@@ -847,6 +875,66 @@ private fun SourcePicker(source: String, title: String, onPick: (JSONObject) -> 
     }
 }
 
+/** One line of the season menu: "ซีซั่น 2: ชื่อ". */
+private fun partName(c: JSONObject): String {
+    val (s, p) = c.getInt("season") to c.getInt("part")
+    val kind = when {
+        s > 0 -> "ซีซั่น $s" + if (p > 0) " พาร์ท $p" else ""
+        !c.isNull("on_page") -> "ตอนพิเศษ"
+        else -> when (val f = c.str("format")) { "MOVIE" -> "มูฟวี่"; "SPECIAL" -> "ตอนพิเศษ"; "TV_SHORT" -> "TV"; else -> f ?: "อื่นๆ" }
+    }
+    return listOfNotNull(kind, c.str("title_english") ?: c.str("title_romaji")).joinToString(": ")
+}
+
+/** Every season of the show, then its movies and specials: those of this page change the list, the others open their own page. */
+@Composable
+private fun SeasonMenu(nav: Nav, source: String, meta: JSONObject?, seasons: List<Int>, current: Int, onSeason: (Int) -> Unit) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val adult = load("sources ${Prefs.adult}") { Core.list("sources") }.value?.getOrNull()?.any { it.getString("id") == source && it.getBoolean("adult") } != false
+    val id = meta?.optLong("anilist_id")?.takeIf { it > 0 && !adult }
+    val list = load("parts $id $seasons") { Core.list("parts", "id" to id, "seasons" to JSONArray(seasons)) }.value?.getOrNull().orEmpty()
+    if (list.size < 2) return
+    var open by remember { mutableStateOf(false) }
+    var busy by remember { mutableStateOf(false) }
+    fun isNow(c: JSONObject) = c.getBoolean("here") || !c.isNull("on_page") && c.getInt("on_page") == current
+    fun pick(c: JSONObject) {
+        if (isNow(c)) return
+        if (!c.isNull("on_page")) return onSeason(c.getInt("on_page"))
+        busy = true
+        scope.launch {
+            runCatching { Core.ask("findPart", "source" to source, "id" to id, "part" to c.getLong("id")) as JSONObject? }.onSuccess { r ->
+                if (r != null) nav.stack[nav.stack.lastIndex] = Route.Detail(r.getJSONObject("card"), season = r.optInt("season", -1))
+                else {
+                    Toast.makeText(context, "ไม่พบรายการที่ตรงกัน กำลังแสดงผลการค้นหา", Toast.LENGTH_LONG).show()
+                    nav.find(c.str("title_english") ?: c.str("title_romaji") ?: "", c.str("title_romaji"))
+                }
+            }.onFailure { if (it is CancellationException) throw it; Toast.makeText(context, "ค้นหาไม่สำเร็จ โปรดลองอีกครั้ง", Toast.LENGTH_SHORT).show() }
+            busy = false
+        }
+    }
+    Box(Modifier.fillMaxWidth().padding(16.dp, 8.dp)) {
+        Surface({ open = true }, Modifier.fillMaxWidth().heightIn(min = 52.dp), enabled = !busy, shape = MaterialTheme.shapes.medium, color = MaterialTheme.colorScheme.surfaceContainerHigh) {
+            Row(Modifier.padding(start = 16.dp, end = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+                Text(if (busy) "กำลังค้นหา…" else list.firstOrNull(::isNow)?.let(::partName) ?: "เลือกซีซั่น", Modifier.weight(1f), fontSize = 16.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                if (busy) CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp) else Icon(Icons.Default.ArrowDropDown, null)
+            }
+        }
+        DropdownMenu(open, { open = false }, Modifier.widthIn(min = 300.dp).heightIn(max = 460.dp)) {
+            list.forEach { c ->
+                val out = c.getBoolean("released") || !c.isNull("on_page")
+                val facts = listOfNotNull(if (out) null else "ยังไม่ฉาย", c.optInt("year").takeIf { it > 0 }?.toString(), c.optInt("episodes").takeIf { it > 0 }?.let { "$it ตอน" })
+                DropdownMenuItem({
+                    Column(Modifier.padding(vertical = 6.dp)) {
+                        Text(partName(c), fontSize = 15.sp, lineHeight = 21.sp, color = if (isNow(c)) Accent else Color.Unspecified, fontWeight = if (isNow(c)) FontWeight.SemiBold else null, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                        if (facts.isNotEmpty()) Text(facts.joinToString(" · "), color = Muted, fontSize = 12.sp)
+                    }
+                }, { open = false; pick(c) }, enabled = out)
+            }
+        }
+    }
+}
+
 /** A wide button with its picture and name; filled while it is on. */
 @Composable
 private fun Action(icon: ImageVector, label: String, on: Boolean, modifier: Modifier, onClick: () -> Unit) {
@@ -860,7 +948,7 @@ private fun Action(icon: ImageVector, label: String, on: Boolean, modifier: Modi
 }
 
 @Composable
-private fun DetailScreen(nav: Nav, card: JSONObject, from: String?) {
+private fun DetailScreen(nav: Nav, card: JSONObject, from: String?, opened: Int) {
     val context = LocalContext.current
     val source = card.getString("source")
     val url = card.getString("url")
@@ -873,7 +961,7 @@ private fun DetailScreen(nav: Nav, card: JSONObject, from: String?) {
     LaunchedEffect(episodes) { if (episodes.isNotEmpty()) NewEps.seen(url, NewEps.latest(episodes)) }
     val last = Lib.history.firstOrNull { it.getJSONObject("card").getString("url") == url }
     var dub by rememberSaveable { mutableStateOf(last?.optBoolean("dub") ?: TrackPref.dub(context)) }
-    var season by rememberSaveable { mutableIntStateOf(-1) }
+    var season by rememberSaveable { mutableIntStateOf(opened) }
     var expanded by rememberSaveable { mutableStateOf(false) }
     val hasBoth = episodes.any { it.optBoolean("dub") } && episodes.any { !it.optBoolean("dub") }
     val track = if (hasBoth) episodes.filter { it.optBoolean("dub") == dub } else episodes
@@ -996,11 +1084,7 @@ private fun DetailScreen(nav: Nav, card: JSONObject, from: String?) {
                 FilterChip(dub, { dub = true; TrackPref.set(context, true) }, { Text("พากย์ไทย") })
             }
         }
-        if (seasons.size > 1) item {
-            LazyRow(contentPadding = PaddingValues(horizontal = 16.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                items(seasons) { s -> FilterChip(s == current, { season = s }, { Text("Season $s") }) }
-            }
-        }
+        if (d != null) item { SeasonMenu(nav, source, meta, seasons, current) { season = it } }
         if (shown.isNotEmpty()) item {
             Row(Modifier.fillMaxWidth().padding(start = 20.dp, end = 12.dp, top = 12.dp), verticalAlignment = Alignment.CenterVertically) {
                 Text("ตอนทั้งหมด", fontSize = 20.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))

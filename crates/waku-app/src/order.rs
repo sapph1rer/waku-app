@@ -1,5 +1,5 @@
 //! Watch order tab: the whole franchise (seasons, movies, OVAs, side stories) in air-date order, from AniList's
-//! relations; kept on disk a week (`<cache>/waku/order/<id>.json`). Picking an entry searches the sources.
+//! relations (`meta::parts`), and the season menu above the episodes. Picking an entry opens its page.
 
 use crate::app::{Msg, WakuApp};
 use crate::i18n::tr;
@@ -8,32 +8,8 @@ use crate::widgets;
 use egui::{CornerRadius, RichText, Sense, Ui, pos2, vec2};
 use egui_phosphor::regular as icon;
 use waku_core::meta::AnimeMeta;
-use waku_core::meta::anilist::OrderItem;
-
-const KEEP_SECS: u64 = 7 * 86_400;
-
-fn path(id: u64) -> std::path::PathBuf {
-    waku_core::profile::cache_dir().join("order").join(format!("{id}.json"))
-}
-
-pub fn save(id: u64, v: &[OrderItem]) {
-    let p = path(id);
-    if let Some(d) = p.parent() {
-        let _ = std::fs::create_dir_all(d);
-    }
-    if let Ok(t) = serde_json::to_string(v) {
-        let _ = std::fs::write(p, t);
-    }
-}
-
-fn load(id: u64) -> Option<Vec<OrderItem>> {
-    let p = path(id);
-    let age = p.metadata().ok()?.modified().ok()?.elapsed().ok()?.as_secs();
-    if age > KEEP_SECS {
-        return None;
-    }
-    serde_json::from_str(&std::fs::read_to_string(p).ok()?).ok()
-}
+use waku_core::AnimeCard;
+use waku_core::meta::parts::{self, Choice};
 
 fn relation_name(r: &str) -> &'static str {
     match r {
@@ -71,52 +47,113 @@ impl WakuApp {
             .fold(None, |a: Option<f32>, n| Some(a.map_or(n, |a| a.max(n))))
     }
 
-    /// Start loading the franchise of an AniList show (from disk, else AniList) unless it is known.
-    pub fn ensure_order(&mut self, id: u64) {
+    /// Start loading the franchise of an AniList show unless it is known.
+    fn ensure_order(&mut self, id: u64) {
         if !self.orders.contains_key(&id) {
-            match load(id) {
-                Some(v) => {
-                    self.orders.insert(id, Some(Ok(v)));
-                }
-                None => {
-                    self.orders.insert(id, None);
-                    self.spawn(move |mgr| Msg::Order(id, waku_core::meta::anilist::watch_order(mgr.http(), id).map_err(|e| format!("{e:#}"))));
-                }
-            }
+            self.orders.insert(id, None);
+            self.spawn(move |mgr| Msg::Order(id, parts::franchise(mgr.http(), id).map_err(|e| format!("{e:#}"))));
         }
     }
 
-    /// Names for a page's seasons (1, 2, …): the TV seasons of the franchise in air order, when AniList knows
-    /// as many as the page has (a page with one season is the show itself).
-    pub fn season_names(&mut self, m: Option<&AnimeMeta>, seasons: &[u32]) -> std::collections::HashMap<u32, String> {
-        let mut out = std::collections::HashMap::new();
-        let Some(m) = m.filter(|m| m.matched) else { return out };
-        let english = self.settings.language != "th";
-        let name = |mm: &AnimeMeta| if english { mm.title_english.clone().or(mm.title_romaji.clone()) } else { mm.title_romaji.clone().or(mm.title_english.clone()) };
-        if seasons.len() <= 1 {
-            if let (Some(s), Some(n)) = (seasons.first(), name(m)) {
-                out.insert(*s, n);
+    fn part_title(&self, c: &Choice) -> String {
+        let (en, ro) = (c.title_english.clone(), c.title_romaji.clone());
+        if self.settings.language != "th" { en.or(ro) } else { ro.or(en) }.unwrap_or_default()
+    }
+
+    /// The season menu: every season, then movies and specials. Answers the season of this page that was picked;
+    /// another page is looked for and opened. Nothing is drawn when there is only one thing to pick.
+    pub fn season_menu(&mut self, ui: &mut Ui, m: Option<&AnimeMeta>, adult: bool, seasons: &[u32], now: u32) -> Option<u32> {
+        let id = m.filter(|m| m.matched && !adult).and_then(|m| m.anilist_id);
+        if let Some(id) = id {
+            self.ensure_order(id);
+        }
+        let items = id.and_then(|id| self.orders.get(&id)).and_then(|o| o.as_ref()?.as_ref().ok());
+        let list = parts::choices(items.map_or(&[], |v| v.as_slice()), id, seasons);
+        if list.len() < 2 {
+            return None;
+        }
+        let name = |c: &Choice| {
+            let (s, p, title) = (c.season, c.part, self.part_title(c));
+            let kind = match (s, p) {
+                (0, _) if c.on_page.is_some() => tr("Specials", "ตอนพิเศษ").to_string(),
+                (0, _) => c.format.as_deref().map(format_label).unwrap_or_default().to_string(),
+                (_, 0) => crate::trf!("Season {s}", "ซีซั่น {s}"),
+                _ => crate::trf!("Season {s} Part {p}", "ซีซั่น {s} พาร์ท {p}"),
+            };
+            if title.is_empty() { kind } else { format!("{kind}: {title}") }
+        };
+        let is_now = |c: &Choice| c.here || c.on_page == Some(now);
+        let shown = list.iter().find(|c| is_now(c)).map_or(tr("Select season", "เลือกซีซั่น").to_string(), name);
+        let mut picked = None;
+        ui.add_enabled_ui(self.part_wait.is_none(), |ui| {
+            egui::ComboBox::from_id_salt("season").width(420.0).height(420.0).truncate().selected_text(RichText::new(shown).font(bold(16.0)).color(TEXT)).show_ui(ui, |ui| {
+                ui.set_min_width(520.0);
+                for c in &list {
+                    let (y, n) = (c.year.unwrap_or(0), c.episodes.unwrap_or(0));
+                    let facts = [
+                        (!c.released).then(|| tr("Not yet released", "ยังไม่ฉาย").to_string()),
+                        (y > 0).then(|| y.to_string()),
+                        (n > 0).then(|| crate::trf!("{n} eps", "{n} ตอน")),
+                    ];
+                    let facts = facts.into_iter().flatten().collect::<Vec<_>>().join(" · ");
+                    let b = egui::Button::selectable(is_now(c), name(c)).shortcut_text(RichText::new(facts).size(12.5).color(if is_now(c) { TEXT } else { MUTED })).truncate().min_size(vec2(ui.available_width(), 34.0));
+                    if ui.add_enabled(c.released || c.on_page.is_some(), b).clicked() {
+                        picked = Some(c.clone());
+                        ui.close();
+                    }
+                }
+            });
+        });
+        if self.part_wait.is_some() {
+            ui.spinner();
+            ui.label(RichText::new(tr("Searching…", "กำลังค้นหา…")).color(MUTED));
+        }
+        let c = picked.filter(|c| !is_now(c))?;
+        if c.on_page.is_none()
+            && let (Some(from), Some(part)) = (id, c.id)
+        {
+            self.open_part(from, part, c.title_romaji.or(c.title_english).unwrap_or_default());
+        }
+        c.on_page
+    }
+
+    /// Finds the page of another part of the franchise: on the source of the open page, else on the others.
+    fn open_part(&mut self, franchise: u64, part: u64, title: String) {
+        let (Some(st), None) = (&self.detail, &self.part_wait) else { return };
+        let (source, from) = (st.card.source.clone(), st.card.url.clone());
+        self.part_wait = Some(from.clone());
+        self.spawn(move |m| {
+            let res = parts::franchise(m.http(), franchise).map(|items| m.find_part(&source, &items, part));
+            Msg::Part { from, title, res: res.map_err(|e| format!("{e:#}")) }
+        });
+    }
+
+    pub fn on_part(&mut self, from: String, title: String, res: Result<Option<(AnimeCard, Option<u32>)>, String>) {
+        self.part_wait = None;
+        if self.page != crate::app::Page::Detail || self.detail.as_ref().is_none_or(|d| d.card.url != from) {
+            return; // the user went somewhere else meanwhile
+        }
+        match res {
+            Ok(Some((card, season))) => {
+                self.open(&card);
+                if let Some(d) = &mut self.detail {
+                    d.season = season;
+                }
             }
-            return out;
-        }
-        let Some(id) = m.anilist_id else { return out };
-        self.ensure_order(id);
-        let Some(Some(Ok(items))) = self.orders.get(&id) else { return out };
-        let tv: Vec<&AnimeMeta> = items
-            .iter()
-            .filter(|x| x.main && matches!(x.meta.format.as_deref(), Some("TV") | Some("TV_SHORT") | Some("ONA")))
-            .map(|x| &x.meta)
-            .collect();
-        // season n is the n-th TV entry; a page numbering more seasons than AniList has gets no names
-        if seasons.iter().any(|s| *s == 0 || *s as usize > tv.len()) {
-            return out;
-        }
-        for s in seasons {
-            if let Some(n) = name(tv[*s as usize - 1]) {
-                out.insert(*s, n);
+            Ok(None) => {
+                self.notify(tr("No exact match. Showing search results.", "ไม่พบรายการที่ตรงกัน กำลังแสดงผลการค้นหา"));
+                self.find_title(&title);
             }
+            Err(e) => self.notify(crate::app::friendly_error(&e)),
         }
-        out
+    }
+
+    /// Looks a title up on the sources (the romaji one matches Thai sites best).
+    pub fn find_title(&mut self, title: &str) {
+        self.search_box = title.to_string();
+        self.remember_search(title);
+        self.run_search(title);
+        self.go(crate::app::Page::Search);
     }
 
     pub fn order_tab(&mut self, ui: &mut Ui, m: Option<&AnimeMeta>) {
@@ -150,6 +187,10 @@ impl WakuApp {
         ui.horizontal(|ui| {
             let total = items.len();
             ui.label(RichText::new(crate::trf!("{total} titles · {n_main} main story", "{total} ภาค · เนื้อเรื่องหลัก {n_main}")).color(MUTED));
+            if self.part_wait.is_some() {
+                ui.spinner();
+                ui.label(RichText::new(tr("Searching…", "กำลังค้นหา…")).color(MUTED));
+            }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if widgets::chip(ui, tr("Main story only", "เฉพาะเนื้อเรื่องหลัก"), self.order_main_only, None).clicked() {
                     self.order_main_only = !self.order_main_only;
@@ -220,22 +261,20 @@ impl WakuApp {
                 ui.painter().text(
                     pos2(rx, rect.max.y - 16.0),
                     egui::Align2::RIGHT_BOTTOM,
-                    format!("{}  {}", tr("Find on sources", "หาในแหล่ง"), icon::ARROW_RIGHT),
+                    format!("{}  {}", tr("Open", "เปิด"), icon::ARROW_RIGHT),
                     egui::FontId::proportional(12.5),
                     if resp.hovered() { ACCENT_HI } else { DIM },
                 );
             }
-            if !here && resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+            if !here && mm.status.as_deref() != Some("NOT_YET_RELEASED") && resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                 pick = Some(mm.clone());
             }
             ui.add_space(8.0);
         }
-        if let Some(m) = pick {
-            let q = m.title_romaji.clone().or(m.title_english.clone()).unwrap_or_default();
-            self.search_box = q.clone();
-            self.remember_search(&q);
-            self.run_search(&q);
-            self.go(crate::app::Page::Search);
+        if let Some(m) = pick
+            && let Some(part) = m.anilist_id
+        {
+            self.open_part(id, part, m.title_romaji.or(m.title_english).unwrap_or_default());
         }
     }
 }

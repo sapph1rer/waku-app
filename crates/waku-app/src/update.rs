@@ -1,8 +1,7 @@
 //! Updates from GitHub.
 //!
-//! * The app: the newest Release of the repository (Settings › Updates; default `sapph1rer/waku-app`). Its
-//!   zip (`waku-windows-x64.zip`: waku-app.exe, waku-browser.exe, libmpv-2.dll …) is downloaded, checked against
-//!   the `.sha256` published beside it, unpacked, and copied over the program's folder. Windows lets a running
+//! * The app: the newest release for Windows (`waku_core::release`; repository in Settings, default
+//!   `sapph1rer/waku-app`). Its zip (waku-app.exe, waku-browser.exe, libmpv-2.dll …) is downloaded, unpacked, and copied over the program's folder. Windows lets a running
 //!   .exe / .dll be renamed but not overwritten, so each old file becomes `<name>.old-<n>` first (removed at the
 //!   next start); then the new waku-app.exe is started and this one closes.
 //! * The sources' rules: `crates/waku-core/sources.default.toml` on the main branch, taken when its `revision`
@@ -13,32 +12,26 @@
 use crate::app::{Msg, WakuApp};
 use crate::i18n::tr;
 use anyhow::{Context, Result, anyhow, bail};
-use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
+use waku_core::release::{self, Release};
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
-
-#[derive(Clone, Debug)]
-pub struct Release {
-    pub tag: String,
-    pub version: (u32, u32, u32),
-    pub notes: String,
-    pub page: String,
-    pub asset_url: Option<String>,
-    pub asset_name: String,
-    pub asset_size: u64,
-    pub sha_url: Option<String>,
-}
+/// How often a Waku that stays open looks again.
+const EVERY: Duration = Duration::from_secs(6 * 3600);
 
 #[derive(Default)]
 pub struct UpdateState {
     pub checking: bool,
-    pub checked: bool,
+    /// the last answer: there is nothing newer
+    pub up_to_date: bool,
+    pub asked: Option<Instant>,
     pub latest: Option<Release>,
     pub error: Option<String>,
-    /// downloading / installing: (bytes done, total)
+    /// the update window is open
+    pub show: bool,
+    /// downloading: (bytes done, total)
     pub progress: Option<Arc<Mutex<(u64, u64)>>>,
     pub installed: Option<PathBuf>,
     /// newer sources rules waiting because sources.toml was edited by hand: (text, revision)
@@ -46,136 +39,11 @@ pub struct UpdateState {
     pub sources_note: Option<String>,
     /// the check made at start-up is still shown on the start-up screen
     pub startup: bool,
-    /// the user said "later" to the version offered on the start-up screen
-    pub later: bool,
-}
-
-pub fn parse_version(s: &str) -> Option<(u32, u32, u32)> {
-    let s = s.trim().trim_start_matches(['v', 'V']);
-    let core = s.split(['-', '+']).next()?;
-    let mut it = core.split('.').map(|x| x.parse::<u32>().ok());
-    let a = it.next()??;
-    let b = it.next().flatten().unwrap_or(0);
-    let c = it.next().flatten().unwrap_or(0);
-    Some((a, b, c))
-}
-
-pub fn is_newer(release: (u32, u32, u32)) -> bool {
-    parse_version(VERSION).is_some_and(|me| release > me)
 }
 
 /// Is this a build run from the source tree (cargo's target folder)? Those are not replaced.
 pub fn dev_build() -> bool {
     std::env::current_exe().map(|p| p.components().any(|c| c.as_os_str() == "target")).unwrap_or(false)
-}
-
-pub fn parse_release(v: &serde_json::Value) -> Result<Release> {
-    let tag = v["tag_name"].as_str().ok_or_else(|| anyhow!("no releases yet"))?.to_string();
-    let version = parse_version(&tag).ok_or_else(|| anyhow!("release tag {tag} is not a version"))?;
-    let assets: Vec<&serde_json::Value> = v["assets"].as_array().map(|a| a.iter().collect()).unwrap_or_default();
-    let name_of = |a: &serde_json::Value| a["name"].as_str().unwrap_or("").to_string();
-    // the Windows zip: prefer one saying windows / x64
-    let zip = assets
-        .iter()
-        .filter(|a| name_of(a).to_lowercase().ends_with(".zip"))
-        .max_by_key(|a| {
-            let n = name_of(a).to_lowercase();
-            (n.contains("windows") || n.contains("win")) as u8 * 2 + (n.contains("x64") || n.contains("x86_64")) as u8
-        });
-    let (asset_url, asset_name, asset_size) = match zip {
-        Some(a) => (a["browser_download_url"].as_str().map(String::from), name_of(a), a["size"].as_u64().unwrap_or(0)),
-        None => (None, String::new(), 0),
-    };
-    let sha_url = assets
-        .iter()
-        .find(|a| !asset_name.is_empty() && name_of(a).eq_ignore_ascii_case(&format!("{asset_name}.sha256")))
-        .and_then(|a| a["browser_download_url"].as_str().map(String::from));
-    Ok(Release {
-        tag,
-        version,
-        notes: v["body"].as_str().unwrap_or("").trim().to_string(),
-        page: v["html_url"].as_str().unwrap_or("").to_string(),
-        asset_url,
-        asset_name,
-        asset_size,
-        sha_url,
-    })
-}
-
-/// Newest release: the GitHub API first (has the notes); if it refuses (60 requests/hour per IP,
-/// easily used up on shared VPN/WARP addresses), the github.com release pages instead.
-pub fn latest_release(http: &waku_core::http::Http, repo: &str) -> Result<Release> {
-    let repo = repo.trim().trim_matches('/');
-    match latest_from_api(http, repo) {
-        Ok(r) => Ok(r),
-        Err(api) => latest_from_web(repo).with_context(|| format!("{api:#}")),
-    }
-}
-
-fn latest_from_api(http: &waku_core::http::Http, repo: &str) -> Result<Release> {
-    let url = format!("https://api.github.com/repos/{repo}/releases/latest");
-    let v = http
-        .get_json(&url, &[("Accept", "application/vnd.github+json"), ("X-GitHub-Api-Version", "2022-11-28")])
-        .with_context(|| format!("GitHub {repo}"))?;
-    if let Some(m) = v["message"].as_str()
-        && v.get("tag_name").is_none()
-    {
-        bail!("GitHub: {m}");
-    }
-    parse_release(&v)
-}
-
-/// `/releases/latest` redirects to `/releases/tag/<tag>`; the asset list comes from `expanded_assets`.
-fn latest_from_web(repo: &str) -> Result<Release> {
-    let c = client();
-    let resp = c.get(format!("https://github.com/{repo}/releases/latest")).send()?.error_for_status()?;
-    let page = resp.url().to_string();
-    let tag = page
-        .rsplit_once("/releases/tag/")
-        .map(|(_, t)| t.trim_end_matches('/').to_string())
-        .filter(|t| !t.is_empty())
-        .ok_or_else(|| anyhow!("no releases yet"))?;
-    let html = c.get(format!("https://github.com/{repo}/releases/expanded_assets/{tag}")).send()?.error_for_status()?.text()?;
-    parse_release(&web_release_json(repo, &tag, &page, &html))
-}
-
-/// The API's release shape, built from the release page's asset links (sizes and notes unknown).
-fn web_release_json(repo: &str, tag: &str, page: &str, assets_html: &str) -> serde_json::Value {
-    let prefix = format!("/{repo}/releases/download/{tag}/");
-    let mut assets: Vec<serde_json::Value> = vec![];
-    for part in assets_html.split("href=\"").skip(1) {
-        let href = part.split('"').next().unwrap_or("");
-        if let Some(name) = href.strip_prefix(&prefix)
-            && !assets.iter().any(|a| a["name"] == name)
-        {
-            assets.push(serde_json::json!({ "name": name, "browser_download_url": format!("https://github.com{href}") }));
-        }
-    }
-    serde_json::json!({ "tag_name": tag, "html_url": page, "body": "", "assets": assets })
-}
-
-fn client() -> reqwest::blocking::Client {
-    reqwest::blocking::Client::builder()
-        .connect_timeout(Duration::from_secs(15))
-        .timeout(Duration::from_secs(120))
-        .user_agent(concat!("waku/", env!("CARGO_PKG_VERSION")))
-        .build()
-        .expect("http client")
-}
-
-fn sha256_hex(path: &Path) -> Result<String> {
-    use sha2::Digest;
-    let mut f = std::fs::File::open(path)?;
-    let mut h = sha2::Sha256::new();
-    let mut buf = vec![0u8; 1 << 16];
-    loop {
-        let n = f.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        h.update(&buf[..n]);
-    }
-    Ok(h.finalize().iter().map(|b| format!("{b:02x}")).collect())
 }
 
 /// Unpack `zip` into `dir`; a single top folder inside the zip is skipped. Returns the files (relative paths).
@@ -214,22 +82,36 @@ pub fn unpack(zip: &Path, dir: &Path) -> Result<Vec<PathBuf>> {
     Ok(out)
 }
 
-/// Copy the unpacked files over `target`, moving files in use aside (`.old-N`) first.
+/// Copy the unpacked files over `target`, moving files in use aside (`.old-N`) first. When one cannot be
+/// replaced, those already done are put back: the program folder never holds half an update.
 pub fn swap_in(src: &Path, files: &[PathBuf], target: &Path) -> Result<()> {
     let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-    for rel in files {
-        let from = src.join(rel);
+    let mut done: Vec<(PathBuf, Option<PathBuf>)> = Vec::new();
+    let mut one = |rel: &PathBuf| -> Result<()> {
         let to = target.join(rel);
         if let Some(d) = to.parent() {
             std::fs::create_dir_all(d)?;
         }
+        let mut aside = None;
         if to.exists() {
-            let aside = to.with_file_name(format!("{}.old-{stamp}", to.file_name().unwrap_or_default().to_string_lossy()));
-            std::fs::rename(&to, &aside).with_context(|| format!("move aside {}", to.display()))?;
+            let old = to.with_file_name(format!("{}.old-{stamp}", to.file_name().unwrap_or_default().to_string_lossy()));
+            std::fs::rename(&to, &old).with_context(|| format!("move aside {}", to.display()))?;
+            aside = Some(old);
         }
-        std::fs::copy(&from, &to).with_context(|| format!("copy {}", to.display()))?;
+        done.push((to.clone(), aside));
+        std::fs::copy(src.join(rel), &to).with_context(|| format!("copy {}", to.display()))?;
+        Ok(())
+    };
+    let r = files.iter().try_for_each(&mut one);
+    if r.is_err() {
+        for (to, aside) in done.into_iter().rev() {
+            let _ = std::fs::remove_file(&to);
+            if let Some(old) = aside {
+                let _ = std::fs::rename(old, &to);
+            }
+        }
     }
-    Ok(())
+    r
 }
 
 /// Files left by an earlier update (`*.old-N`): removed at start (they are no longer in use).
@@ -250,57 +132,30 @@ pub fn clean_old() {
     }
 }
 
-/// Download, check and put the release in place. Returns the new program to start.
-pub fn install(r: &Release, progress: &Mutex<(u64, u64)>) -> Result<PathBuf> {
-    let url = r.asset_url.clone().ok_or_else(|| anyhow!("the release {} has no Windows zip", r.tag))?;
-    let exe = std::env::current_exe()?;
-    let target = exe.parent().ok_or_else(|| anyhow!("program folder"))?.to_path_buf();
+/// Download, check and put the release in place. Returns the new program to start; the error is for people.
+pub fn install(r: &Release, progress: &Mutex<(u64, u64)>) -> Result<PathBuf, String> {
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let target = exe.parent().ok_or("program folder")?.to_path_buf();
     let work = waku_core::profile::cache_dir().join("update");
-    std::fs::create_dir_all(&work)?;
-    let zip = work.join(&r.asset_name);
-    let c = client();
-    let mut resp = c.get(&url).send()?.error_for_status()?;
-    let total = resp.content_length().unwrap_or(r.asset_size);
-    *progress.lock().unwrap() = (0, total);
-    let mut f = std::fs::File::create(&zip)?;
-    let mut buf = vec![0u8; 1 << 16];
-    let mut done = 0u64;
-    loop {
-        let n = resp.read(&mut buf)?;
-        if n == 0 {
-            break;
+    let zip = release::download(r, &work, progress)
+        .map_err(|e| format!("{} ({e:#})", tr("Download failed. Check your connection and try again.", "ดาวน์โหลดไม่สำเร็จ โปรดตรวจสอบการเชื่อมต่อแล้วลองอีกครั้ง")))?;
+    let put = || -> Result<PathBuf> {
+        let dir = work.join(&r.version);
+        let files = unpack(&zip, &dir)?;
+        let exe_name = exe.file_name().ok_or_else(|| anyhow!("program name"))?;
+        if !files.iter().any(|p| p.file_name() == Some(exe_name)) {
+            bail!("the zip has no {}", exe_name.to_string_lossy());
         }
-        f.write_all(&buf[..n])?;
-        done += n as u64;
-        *progress.lock().unwrap() = (done, total);
-    }
-    drop(f);
-    if total > 0 && done != total {
-        bail!("the download stopped early ({done} of {total} bytes)");
-    }
-    // checksum published beside the zip
-    match &r.sha_url {
-        Some(u) => {
-            let want = c.get(u).send()?.error_for_status()?.text()?;
-            let want = want.split_whitespace().next().unwrap_or("").to_lowercase();
-            let got = sha256_hex(&zip)?;
-            if want.len() != 64 || want != got {
-                let _ = std::fs::remove_file(&zip);
-                bail!("the download does not match its checksum — not installed");
-            }
-        }
-        None => bail!("the release has no {}.sha256 — not installed (unverified)", r.asset_name),
-    }
-    let dir = work.join(&r.tag);
-    let files = unpack(&zip, &dir)?;
-    let exe_name = exe.file_name().unwrap_or_default().to_owned();
-    if !files.iter().any(|p| p.file_name() == Some(exe_name.as_os_str()) || p.file_name().is_some_and(|n| n == "waku-app.exe" || n == "waku-app")) {
-        bail!("the zip has no waku-app.exe");
-    }
-    swap_in(&dir, &files, &target)?;
-    let _ = std::fs::remove_file(&zip);
-    let new_exe = target.join(files.iter().find(|p| p.file_name() == Some(exe_name.as_os_str())).cloned().unwrap_or_else(|| PathBuf::from(&exe_name)));
-    Ok(new_exe)
+        swap_in(&dir, &files, &target)?;
+        let _ = std::fs::remove_dir_all(&work);
+        Ok(target.join(exe_name))
+    };
+    put().map_err(|e| format!("{} ({e:#})", tr("The update could not be installed. The current version is unchanged.", "ติดตั้งอัปเดตไม่สำเร็จ เวอร์ชันเดิมยังใช้งานได้ตามปกติ")))
+}
+
+/// Ask GitHub on a background thread's time.
+pub fn look(repo: &str) -> Result<Option<Release>, String> {
+    release::newest(repo, release::App::Windows, VERSION).map_err(|e| format!("{e:#}"))
 }
 
 impl WakuApp {
@@ -309,42 +164,53 @@ impl WakuApp {
             return;
         }
         self.upd.checking = true;
+        self.upd.asked = Some(Instant::now());
         self.upd.error = None;
         let repo = self.settings.update_repo.clone();
-        self.spawn(move |m| Msg::Update { manual, res: latest_release(m.http(), &repo).map_err(|e| format!("{e:#}")) });
+        self.spawn(move |_| Msg::Update { manual, res: look(&repo) });
     }
 
-    pub fn on_update(&mut self, manual: bool, res: Result<Release, String>) {
+    /// A Waku that is left open for days hears of new versions too.
+    pub fn check_now_and_then(&mut self) {
+        if self.settings.check_updates && self.upd.asked.is_some_and(|t| t.elapsed() > EVERY) {
+            self.check_app_update(false);
+        }
+    }
+
+    pub fn on_update(&mut self, manual: bool, res: Result<Option<Release>, String>) {
         self.upd.checking = false;
-        self.upd.checked = true;
         match res {
             Ok(r) => {
-                let newer = is_newer(r.version);
-                // on the start-up screen a new version is offered there (not for a build from the source tree)
-                let on_splash = self.upd.startup && self.splash_out.is_none() && !dev_build();
-                if newer && !manual && !on_splash {
-                    let tag = r.tag.clone();
-                    self.notify(crate::trf!("Waku {tag} is available in Settings", "Waku {tag} พร้อมให้อัปเดตในหน้าตั้งค่า"));
+                self.upd.up_to_date = r.is_none();
+                let news = r.is_some() && r != self.upd.latest;
+                if self.upd.installed.is_none() && self.upd.progress.is_none() {
+                    self.upd.latest = r;
                 }
-                self.upd.latest = Some(r);
-            }
-            Err(e) => {
-                if manual {
-                    self.upd.error = Some(crate::app::first_line(&e).to_string());
+                let on_splash = self.upd.startup && self.splash_out.is_none();
+                if let Some(v) = self.upd.latest.as_ref().map(|r| r.version.clone()) {
+                    if manual || (on_splash && !dev_build()) {
+                        self.upd.show = true;
+                    } else if news {
+                        self.notify(crate::trf!("Waku {v} is available in Settings", "Waku {v} พร้อมให้อัปเดตในหน้าตั้งค่า"));
+                    }
                 }
             }
+            Err(e) if manual => {
+                waku_core::http::note(&format!("update check: {e}"));
+                self.upd.error = Some(tr("Could not check for updates. Please try again.", "ตรวจสอบอัปเดตไม่ได้ โปรดลองอีกครั้ง").into());
+            }
+            Err(_) => {}
         }
     }
 
     pub fn start_install(&mut self) {
         let Some(r) = self.upd.latest.clone() else { return };
-        let prog = Arc::new(Mutex::new((0u64, 0u64)));
+        let prog = Arc::new(Mutex::new((0u64, r.size)));
         self.upd.progress = Some(prog.clone());
         self.upd.error = None;
         let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
         std::thread::spawn(move || {
-            let res = install(&r, &prog).map_err(|e| format!("{e:#}"));
-            let _ = tx.send(Msg::Installed(res));
+            let _ = tx.send(Msg::Installed(install(&r, &prog)));
             ctx.request_repaint();
         });
     }
@@ -353,13 +219,16 @@ impl WakuApp {
         self.upd.progress = None;
         match res {
             Ok(p) => {
-                // asked for on the start-up screen: straight into the new version
-                if self.upd.startup && self.splash_out.is_none() {
+                // straight into the new version, unless that would interrupt something
+                if self.upd.show && self.view.is_none() && !self.dl.busy() {
                     self.restart_into(&p);
                 }
                 self.upd.installed = Some(p);
             }
-            Err(e) => self.upd.error = Some(crate::app::first_line(&e).to_string()),
+            Err(e) => {
+                self.upd.error = Some(e);
+                self.upd.show = true;
+            }
         }
     }
 
@@ -426,71 +295,99 @@ impl WakuApp {
         }
     }
 
-    /// Settings › Updates.
-    /// On the start-up screen: a newer Waku is out — install it now (then the new one starts) or later.
-    pub fn splash_offer(&mut self, ui: &mut egui::Ui, top: egui::Pos2, a: f32) {
+    /// The update window: what is new, then the download with its progress.
+    pub fn update_modal(&mut self, ctx: &egui::Context) {
         use crate::theme::*;
         use crate::widgets;
-        use egui::{RichText, vec2};
-        let Some(r) = self.upd.latest.clone() else { return };
-        let w = 420.0;
-        let rect = egui::Rect::from_min_size(egui::pos2(top.x - w / 2.0, top.y), vec2(w, 260.0));
-        let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(egui::Layout::top_down(egui::Align::Center)));
-        ui.multiply_opacity(a);
-        let tag = r.tag.clone();
-        ui.label(RichText::new(crate::trf!("Waku {tag} is out", "Waku {tag} ออกแล้ว")).font(bold(19.0)).color(ACCENT_HI));
-        ui.label(RichText::new(crate::trf!("You have {VERSION}", "เวอร์ชันที่ใช้อยู่ {VERSION}")).size(12.5).color(MUTED));
-        ui.add_space(8.0);
-        // what changed: the first few lines of the release notes
-        let notes: Vec<&str> = r.notes.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#') && !l.to_lowercase().starts_with("waku v")).take(3).collect();
-        for l in notes {
-            ui.label(RichText::new(l).size(13.0).color(TEXT));
-        }
-        ui.add_space(12.0);
-        if let Some(prog) = &self.upd.progress {
-            let (done, total) = prog.lock().map(|g| *g).unwrap_or((0, 0));
-            let k = if total > 0 { done as f32 / total as f32 } else { 0.0 };
-            ui.add(egui::ProgressBar::new(k).desired_width(300.0).fill(ACCENT));
-            let mb = |b: u64| b as f64 / 1_048_576.0;
-            ui.label(RichText::new(format!("{} {:.1} / {:.1} MB", tr("Downloading", "กำลังดาวน์โหลด"), mb(done), mb(total.max(r.asset_size)))).size(12.5).color(MUTED));
-            return;
-        }
-        if let Some(e) = self.upd.error.clone() {
-            ui.label(RichText::new(e).color(BAD).size(12.5));
-            ui.add_space(6.0);
-        }
-        ui.horizontal(|ui| {
-            // centre the two buttons
-            ui.add_space(((w - 270.0) / 2.0).max(0.0));
-            if widgets::play_button(ui, tr("Update now", "อัปเดตเลย")).clicked() {
-                self.start_install();
+        use egui::RichText;
+        let Some(r) = self.upd.latest.clone().filter(|_| self.upd.show && self.view.is_none()) else { return };
+        let (mut install, mut restart, mut close) = (false, false, false);
+        let mb = |b: u64| b as f64 / 1_048_576.0;
+        let away = crate::library::modal(ctx, "update", |ui| {
+            ui.set_width(460.0);
+            ui.label(RichText::new(tr("Update Waku", "อัปเดต Waku")).font(bold(20.0)));
+            let size = if r.size > 0 { format!(" · {:.0} MB", mb(r.size)) } else { String::new() };
+            ui.label(RichText::new(format!("Windows {VERSION} → {}{size}", r.version)).color(MUTED));
+            ui.add_space(12.0);
+            ui.label(RichText::new(tr("What's new", "มีอะไรใหม่")).font(bold(15.0)));
+            ui.add_space(2.0);
+            egui::ScrollArea::vertical().max_height(260.0).auto_shrink([false, true]).show(ui, |ui| {
+                let notes = if r.notes.is_empty() { tr("Improvements and bug fixes", "ปรับปรุงประสิทธิภาพและแก้ไขข้อผิดพลาด") } else { &r.notes };
+                ui.label(RichText::new(notes).size(13.5).color(TEXT));
+            });
+            ui.add_space(14.0);
+            if let Some(e) = &self.upd.error {
+                ui.label(RichText::new(e).size(13.0).color(BAD));
+                ui.add_space(8.0);
             }
-            if widgets::secondary_button(ui, tr("Later", "ไว้ทีหลัง")).clicked() {
-                self.upd.later = true;
-                let tag = r.tag.clone();
-                self.notify(crate::trf!("Waku {tag} is available in Settings", "Waku {tag} พร้อมให้อัปเดตในหน้าตั้งค่า"));
+            if let Some(p) = &self.upd.progress {
+                let (done, all) = p.lock().map(|g| *g).unwrap_or((0, 0));
+                let k = if all > 0 { done as f32 / all as f32 } else { 0.0 };
+                ui.add(egui::ProgressBar::new(k).desired_height(8.0).fill(ACCENT));
+                ui.add_space(4.0);
+                let line = if all > 0 && done >= all { tr("Installing…", "กำลังติดตั้ง…").to_string() } else { format!("{} {:.1} / {:.1} MB", tr("Downloading", "กำลังดาวน์โหลด"), mb(done), mb(all)) };
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(line).size(13.0).color(MUTED));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| close = widgets::ghost_button(ui, tr("Hide", "ซ่อน")).clicked());
+                });
+                ui.ctx().request_repaint_after(Duration::from_millis(100));
+                return;
             }
+            ui.horizontal(|ui| {
+                if self.upd.installed.is_some() {
+                    restart = widgets::primary_button(ui, tr("Restart now", "เปิดใหม่ตอนนี้")).clicked();
+                } else if dev_build() {
+                    ui.label(RichText::new(tr("Development build", "รุ่นสำหรับนักพัฒนา")).color(MUTED));
+                } else {
+                    install = widgets::primary_button(ui, if self.upd.error.is_some() { tr("Try again", "ลองอีกครั้ง") } else { tr("Update", "อัปเดต") }).clicked();
+                }
+                close = widgets::ghost_button(ui, tr("Later", "ภายหลัง")).clicked();
+            });
         });
+        if install {
+            self.start_install();
+        }
+        if let (true, Some(exe)) = (restart, self.upd.installed.clone()) {
+            self.restart_into(&exe);
+        }
+        // a click beside the window must not hide a download
+        if close || (away && self.upd.progress.is_none()) {
+            self.upd.show = false;
+        }
     }
 
+    /// Settings › Updates.
     pub fn updates_section(&mut self, ui: &mut egui::Ui) {
         use crate::theme::*;
         use crate::widgets;
         use egui_phosphor::regular as icon;
         let line = if self.upd.checking {
             tr("Checking…", "กำลังตรวจสอบ…").to_string()
+        } else if let Some(e) = self.upd.error.clone() {
+            e
+        } else if self.upd.installed.is_some() {
+            tr("Restart Waku to finish updating", "เปิด Waku ใหม่เพื่ออัปเดตให้เสร็จสมบูรณ์").to_string()
+        } else if let Some(p) = &self.upd.progress {
+            ui.ctx().request_repaint_after(Duration::from_millis(500));
+            let (d, t) = p.lock().map(|g| *g).unwrap_or((0, 0));
+            let k = if t > 0 { d * 100 / t } else { 0 };
+            crate::trf!("Downloading {k}%", "กำลังดาวน์โหลด {k}%")
+        } else if let Some(r) = &self.upd.latest {
+            let v = &r.version;
+            crate::trf!("Version {v} is available", "มีเวอร์ชัน {v} ให้อัปเดต")
+        } else if self.upd.up_to_date {
+            crate::trf!("Up to date ({VERSION})", "เป็นเวอร์ชันล่าสุดแล้ว ({VERSION})")
         } else {
-            match &self.upd.latest {
-                Some(r) if is_newer(r.version) => {
-                    let tag = &r.tag;
-                    crate::trf!("{tag} is available", "มีเวอร์ชัน {tag} ให้อัปเดต")
-                }
-                Some(_) => crate::trf!("Up to date ({VERSION})", "เป็นเวอร์ชันล่าสุดแล้ว ({VERSION})"),
-                None => crate::trf!("Version {VERSION}", "เวอร์ชัน {VERSION}"),
-            }
+            crate::trf!("Version {VERSION}", "เวอร์ชัน {VERSION}")
         };
-        if widgets::action(ui, icon::ARROWS_CLOCKWISE, tr("Check for updates", "ตรวจสอบอัปเดต"), &line, TEXT) && !self.upd.checking {
-            self.check_app_update(true);
+        let known = self.upd.latest.is_some();
+        let title = if known { tr("Update Waku", "อัปเดต Waku") } else { tr("Check for updates", "ตรวจสอบอัปเดต") };
+        if widgets::action(ui, icon::ARROWS_CLOCKWISE, title, &line, if known { ACCENT_HI } else { TEXT }) && !self.upd.checking {
+            if known {
+                self.upd.show = true;
+            } else {
+                self.check_app_update(true);
+            }
             self.check_sources_update(true);
         }
         let mut changed = widgets::toggle(ui, icon::POWER, tr("Check on startup", "ตรวจสอบเมื่อเปิดแอป"), "", &mut self.settings.check_updates);
@@ -501,46 +398,12 @@ impl WakuApp {
         egui::Frame::new().inner_margin(egui::Margin::symmetric(16, 0)).show(ui, |ui| self.update_details(ui));
     }
 
-    /// What there is to say or do about the update that was found.
+    /// What there is to say or do about newer source rules.
     fn update_details(&mut self, ui: &mut egui::Ui) {
         use crate::i18n::tr;
         use crate::theme::*;
         use crate::widgets;
         use egui::RichText;
-        if let Some(e) = &self.upd.error {
-            ui.label(RichText::new(e).color(BAD));
-        }
-        if let Some(r) = self.upd.latest.clone().filter(|r| is_newer(r.version)) {
-            if !r.notes.is_empty() {
-                egui::CollapsingHeader::new(RichText::new(tr("What's new", "มีอะไรใหม่")).color(MUTED)).id_salt("relnotes").show(ui, |ui| {
-                    ui.label(RichText::new(&r.notes).size(12.5));
-                });
-            }
-            if let Some(p) = &self.upd.progress {
-                let (d, t) = *p.lock().unwrap();
-                let f = if t > 0 { d as f32 / t as f32 } else { 0.0 };
-                ui.add(egui::ProgressBar::new(f).text(format!("{:.1} / {:.1} MB", d as f64 / 1e6, t as f64 / 1e6)).fill(ACCENT));
-                ui.ctx().request_repaint_after(Duration::from_millis(200));
-            } else if let Some(exe) = self.upd.installed.clone() {
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(tr("Restart Waku to finish updating", "เปิด Waku ใหม่เพื่ออัปเดตให้เสร็จสมบูรณ์")).color(GOOD));
-                    if widgets::play_button(ui, tr("Restart now", "เปิดใหม่ตอนนี้")).clicked() {
-                        self.restart_into(&exe);
-                    }
-                });
-            } else if dev_build() {
-                ui.label(RichText::new(tr("Development build. Download the release:", "รุ่นสำหรับนักพัฒนา ดาวน์โหลดตัวจริงได้ที่:")).color(MUTED));
-                ui.hyperlink(&r.page);
-            } else if r.asset_url.is_some() {
-                let tag = &r.tag;
-                if widgets::play_button(ui, &crate::trf!("Download and install {tag}", "ดาวน์โหลดและติดตั้ง {tag}")).clicked() {
-                    self.start_install();
-                }
-            } else {
-                ui.label(RichText::new(tr("Not available for Windows yet:", "ยังไม่มีสำหรับ Windows:")).color(MUTED));
-                ui.hyperlink(&r.page);
-            }
-        }
         if let Some((text, r)) = self.upd.sources_pending.clone() {
             ui.horizontal(|ui| {
                 ui.label(RichText::new(crate::trf!("Revision {r} is available", "มีรุ่น {r} แล้ว")).color(ACCENT_HI));
@@ -558,51 +421,7 @@ impl WakuApp {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn release_from_web_page() {
-        let html = r#"<a href="/o/r/releases/download/v9.1.0/waku-windows-x64.zip">x</a>
-            <a href="/o/r/releases/download/v9.1.0/waku-windows-x64.zip.sha256">y</a>
-            <a href="/o/r/archive/refs/tags/v9.1.0.zip">src</a>"#;
-        let r = parse_release(&web_release_json("o/r", "v9.1.0", "https://github.com/o/r/releases/tag/v9.1.0", html)).unwrap();
-        assert_eq!(r.version, (9, 1, 0));
-        assert_eq!(r.asset_name, "waku-windows-x64.zip");
-        assert_eq!(r.asset_url.as_deref(), Some("https://github.com/o/r/releases/download/v9.1.0/waku-windows-x64.zip"));
-        assert!(r.sha_url.unwrap().ends_with(".zip.sha256"));
-    }
-
-    /// Hits github.com: `cargo test -p waku-app web_fallback_live -- --ignored`
-    #[test]
-    #[ignore]
-    fn web_fallback_live() {
-        let r = latest_from_web("sapph1rer/waku-app").unwrap();
-        assert!(r.asset_url.is_some() && r.sha_url.is_some(), "{r:?}");
-    }
-
-    #[test]
-    fn versions() {
-        assert_eq!(parse_version("v1.2.3"), Some((1, 2, 3)));
-        assert_eq!(parse_version("0.4"), Some((0, 4, 0)));
-        assert_eq!(parse_version("v2.0.0-beta.1"), Some((2, 0, 0)));
-        assert_eq!(parse_version("latest"), None);
-        assert!((0, 2, 0) > (0, 1, 9));
-    }
-
-    #[test]
-    fn release_json() {
-        let v: serde_json::Value = serde_json::from_str(
-            r#"{"tag_name":"v0.2.0","body":"notes","html_url":"https://github.com/o/r/releases/tag/v0.2.0","assets":[
-            {"name":"waku-src.zip","browser_download_url":"https://x/src.zip","size":5},
-            {"name":"waku-windows-x64.zip","browser_download_url":"https://x/win.zip","size":1234},
-            {"name":"waku-windows-x64.zip.sha256","browser_download_url":"https://x/win.zip.sha256","size":64}]}"#,
-        )
-        .unwrap();
-        let r = parse_release(&v).unwrap();
-        assert_eq!(r.version, (0, 2, 0));
-        assert_eq!(r.asset_name, "waku-windows-x64.zip");
-        assert_eq!(r.sha_url.as_deref(), Some("https://x/win.zip.sha256"));
-        assert!(parse_release(&serde_json::json!({"message": "Not Found"})).is_err());
-    }
+    use std::io::Write;
 
     /// zip with a top folder → unpacked flat → swapped over a folder whose files are "in use" (moved aside)
     #[test]
@@ -629,6 +448,13 @@ mod tests {
         let old: Vec<_> = std::fs::read_dir(base.join("app")).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().contains(".old-")).collect();
         assert_eq!(old.len(), 1);
         assert_eq!(std::fs::read(old[0].path()).unwrap(), b"old");
+        // a file that cannot be copied: everything is as it was before
+        let bad = [PathBuf::from("waku-app.exe"), PathBuf::from("missing.dll")];
+        std::fs::write(base.join("x/waku-app.exe"), b"newer").unwrap();
+        std::fs::write(base.join("app/missing.dll"), b"mine").unwrap();
+        assert!(swap_in(&base.join("x"), &bad, &base.join("app")).is_err());
+        assert_eq!(std::fs::read(base.join("app/waku-app.exe")).unwrap(), b"new");
+        assert_eq!(std::fs::read(base.join("app/missing.dll")).unwrap(), b"mine");
         let _ = std::fs::remove_dir_all(&base);
     }
 }

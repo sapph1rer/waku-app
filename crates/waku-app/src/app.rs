@@ -77,7 +77,7 @@ pub enum Msg {
     /// the newest GitHub release (manual = asked from Settings)
     Update {
         manual: bool,
-        res: Result<crate::update::Release, String>,
+        res: Result<Option<waku_core::release::Release>, String>,
     },
     /// a release was put in place: the new program
     Installed(Result<std::path::PathBuf, String>),
@@ -97,6 +97,11 @@ pub enum Msg {
         pos: f64,
     },
     /// a franchise's watch order
+    /// a show was recognised; its `Meta` with the episode names follows
+    MetaFound { url: String, title: String, m: Box<waku_core::meta::AnimeMeta> },
+    /// the page of another season or movie, looked for from page `from`
+    Part { from: String, title: String, res: Result<Option<(AnimeCard, Option<u32>)>, String> },
+    Recommended(Result<crate::library::Recommended, String>),
     Order(u64, Result<Vec<waku_core::meta::anilist::OrderItem>, String>),
     /// a page of Browse › Discover
     Discover {
@@ -283,6 +288,8 @@ pub struct WakuApp {
     pub meta: MetaStore,
     /// series URLs with a lookup in flight
     pub meta_pending: std::collections::HashSet<String>,
+    /// opened pages being looked up: these do not wait for the cards queued before them
+    pub meta_opened: std::collections::HashSet<String>,
     /// background queue for listing cards (identify only, one request at a time)
     pub meta_queue: Sender<(String, String)>,
     /// series pages already identified once more by the names in their synopsis
@@ -327,6 +334,14 @@ pub struct WakuApp {
     /// Browse › Discover (AniList catalogue with filters); false = the sources' latest lists
     pub discover: crate::discover::DiscoverState,
     pub browse_discover: bool,
+    /// the player is in the small window: how the window was before
+    pub mini: Option<crate::mini::Before>,
+    pub mini_moving: bool,
+    /// the page another part of its franchise is being looked for from
+    pub part_wait: Option<String>,
+    /// "Recommended for You", and when it was asked for
+    pub recommended: Vec<waku_core::meta::AnimeMeta>,
+    pub recommended_at: Option<std::time::Instant>,
     /// franchise watch orders by AniList id (None = loading)
     pub orders: HashMap<u64, Option<Result<Vec<waku_core::meta::anilist::OrderItem>, String>>>,
     pub order_main_only: bool,
@@ -367,7 +382,7 @@ impl WakuApp {
             std::thread::spawn(move || {
                 if !repo.trim().is_empty() {
                     if app {
-                        let _ = tx.send(Msg::Update { manual: false, res: crate::update::latest_release(m.http(), &repo).map_err(|e| format!("{e:#}")) });
+                        let _ = tx.send(Msg::Update { manual: false, res: crate::update::look(&repo) });
                     }
                     // rules are always checked; without auto-update they wait in Settings
                     let _ = tx.send(Msg::SourcesUpdate { manual: false, res: waku_core::profile::check_remote_sources(m.http(), &repo).map_err(|e| format!("{e:#}")) });
@@ -437,6 +452,7 @@ impl WakuApp {
             toast: None,
             meta: MetaStore::load(),
             meta_pending: Default::default(),
+            meta_opened: Default::default(),
             meta_queue: crate::metaui::start_meta_worker(&cc.egui_ctx, tx_meta),
             hint_tried: Default::default(),
             adult_confirm: false,
@@ -462,12 +478,17 @@ impl WakuApp {
             start_once: None,
             discover: Default::default(),
             browse_discover: false,
+            mini: None,
+            mini_moving: false,
+            part_wait: None,
+            recommended: Vec::new(),
+            recommended_at: None,
             orders: HashMap::new(),
             order_main_only: false,
             presence,
             party: None,
             party_ui: Default::default(),
-            upd: crate::update::UpdateState { checking: check_on_start, startup: check_on_start, ..Default::default() },
+            upd: crate::update::UpdateState { checking: check_on_start, startup: check_on_start, asked: Some(std::time::Instant::now()), ..Default::default() },
         };
         for e in app.mgr.load_errors.clone() {
             app.notify(e);
@@ -1115,6 +1136,11 @@ impl WakuApp {
                 }
                 Msg::PlayerCheck(ok) => self.player_ok = Some(ok),
                 Msg::Meta { url, title, res } => self.on_meta(url, title, res),
+                Msg::MetaFound { url, title, m } => {
+                    if self.meta.get(&url, &title).is_none() {
+                        self.meta.set(&url, &title, *m);
+                    }
+                }
                 Msg::IdentifyRes { seq, res } => {
                     if let Some(st) = &mut self.identify
                         && self.identify_seq == seq
@@ -1140,11 +1166,10 @@ impl WakuApp {
                 Msg::PartyClosed => self.party_closed(),
                 Msg::PartyOpen { detail, ep, pos } => self.party_open(detail, ep, pos),
                 Msg::Order(id, r) => {
-                    if let Ok(v) = &r {
-                        crate::order::save(id, v);
-                    }
                     self.orders.insert(id, Some(r));
                 }
+                Msg::Part { from, title, res } => self.on_part(from, title, res),
+                Msg::Recommended(r) => self.on_recommended(r),
                 Msg::Discover { seq, res } => self.on_discover(seq, res),
                 Msg::Scene(r) => {
                     self.scene.busy = false;
@@ -1619,10 +1644,7 @@ impl WakuApp {
         let total = ids.len();
         // first: is there a newer Waku? (a few seconds at most; a new version is offered right here)
         let upd_wait = self.upd.startup && self.upd.checking && now - t0 < 4.0;
-        let offer = self.upd.startup
-            && !self.upd.later
-            && !crate::update::dev_build()
-            && self.upd.latest.as_ref().is_some_and(|r| crate::update::is_newer(r.version));
+        let offer = self.upd.startup && self.upd.show;
         let hold = upd_wait || offer;
         if hold {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
@@ -1664,8 +1686,7 @@ impl WakuApp {
                 let p = ui.painter();
                 p.text(c + vec2(0.0, r + 34.0), egui::Align2::CENTER_CENTER, "Waku", bold(30.0), TEXT.gamma_multiply(a));
                 if offer {
-                    self.splash_offer(ui, c + vec2(0.0, r + 70.0), a);
-                    return;
+                    return; // the update window is up
                 }
                 let status = if upd_wait {
                     tr("Checking for updates…", "กำลังตรวจหาอัปเดต…").to_string()
@@ -1782,13 +1803,18 @@ impl eframe::App for WakuApp {
         self.discord_tick();
         self.account_tick();
         self.friends_tick();
+        self.check_now_and_then();
         let splash_ctx = ctx.clone();
 
+        self.mini_tick();
         // the built-in player takes the whole window while it is open
         if self.view.is_some() {
             egui::CentralPanel::default()
                 .frame(Frame::new().fill(Color32::BLACK))
-                .show(ui, |ui| self.player_screen(ui));
+                .show(ui, |ui| {
+                    self.player_screen(ui);
+                    self.mini_controls(ui);
+                });
             // the watch party follows the player (and its chat floats over the video)
             self.party_ui(&ctx);
             self.sending_modal(&ctx);
@@ -1895,6 +1921,7 @@ impl eframe::App for WakuApp {
         self.scene_dialog(&ctx);
         self.toast(&ctx);
         self.splash(&splash_ctx);
+        self.update_modal(&ctx);
 
         if ctx.input(|i| i.pointer.button_pressed(egui::PointerButton::Extra1)) {
             self.go_back();

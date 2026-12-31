@@ -47,6 +47,8 @@ pub fn start_meta_worker(ctx: &egui::Context, tx: Sender<Msg>) -> Sender<(String
                 break;
             }
             ctx.request_repaint();
+            // AniList answers 30 requests a minute: some are left for the page the user opens
+            std::thread::sleep(std::time::Duration::from_secs(3));
         }
     });
     qtx
@@ -253,7 +255,7 @@ impl WakuApp {
 
     /// Full metadata (with episode titles) for an opened series page.
     pub fn ensure_meta_detail(&mut self, d: &AnimeDetail) {
-        if !self.settings.fetch_meta || self.meta_pending.contains(&d.url) {
+        if !self.settings.fetch_meta || self.meta_opened.contains(&d.url) {
             return;
         }
         let existing = self.meta.get(&d.url, &d.title).cloned();
@@ -268,8 +270,9 @@ impl WakuApp {
         {
             return;
         }
-        self.meta_pending.insert(d.url.clone());
+        self.meta_opened.insert(d.url.clone());
         let (url, title, eps, synopsis) = (d.url.clone(), d.title.clone(), d.episodes.len() as u32, d.synopsis.clone());
+        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
         self.spawn(move |mgr| {
             let http = mgr.http();
             let res = (|| -> anyhow::Result<AnimeMeta> {
@@ -287,6 +290,11 @@ impl WakuApp {
                     }
                     _ => meta::identify_hint(http, &title, &url, eps, &synopsis)?,
                 };
+                if m.matched {
+                    // known already; the episode names below can take seconds more
+                    let _ = tx.send(Msg::MetaFound { url: url.clone(), title: title.clone(), m: Box::new(m.clone()) });
+                    ctx.request_repaint();
+                }
                 Ok(if m.matched { meta::enrich(http, m) } else { m })
             })();
             Msg::Meta {
@@ -299,12 +307,12 @@ impl WakuApp {
 
     pub fn on_meta(&mut self, url: String, title: String, res: Result<AnimeMeta, String>) {
         self.meta_pending.remove(&url);
+        self.meta_opened.remove(&url);
         match res {
             Ok(m) => {
-                // an automatic answer arriving late must not replace a hand-picked match
+                // an automatic answer arriving late must not replace a hand-picked match, nor a card's one the opened page's
                 if let Some(old) = self.meta.get(&url, &title)
-                    && old.manual
-                    && !m.manual
+                    && (old.manual && !m.manual || old.matched && old.anizip && !m.anizip)
                 {
                     return;
                 }

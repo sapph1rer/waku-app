@@ -1,6 +1,14 @@
 package dev.waku.app
 
+import android.Manifest
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
 import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.net.Uri
+import android.os.Build
 import android.widget.Toast
 import androidx.compose.animation.animateContentSize
 import androidx.compose.foundation.background
@@ -31,6 +39,10 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil3.compose.AsyncImage
 import kotlinx.coroutines.*
+import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
+import androidx.work.*
+import java.util.concurrent.TimeUnit
 import org.json.JSONObject
 import java.io.File
 
@@ -39,7 +51,9 @@ object Pals {
     var json by mutableStateOf<JSONObject?>(null)
         private set
     private val scope = CoroutineScope(Dispatchers.Main)
-    private var newest = -1L // the last letter the user was told of
+    const val OPEN = "friends" // the notification's extra
+    /** A notification was tapped: the friends page is to be shown. */
+    var opened by mutableStateOf(false)
     fun of(kind: String) = json?.optJSONArray(kind).objects()
     /** How much waits for an answer. */
     val news get() = of("asked").size + of("mail").size
@@ -48,12 +62,67 @@ object Pals {
     suspend fun ask(op: String, vararg args: Pair<String, Any?>) { json = Core.obj(op, *args) }
 
     suspend fun poll(context: Context) {
-        if (Me.json == null) { json = null; newest = -1; return }
+        schedule(context)
+        if (Me.json == null) { json = null; return }
         runCatching { ask("friends") }.onFailure { if (it is CancellationException) throw it; return }
-        val mail = of("mail")
-        if (newest >= 0) mail.firstOrNull { it.getLong("id") > newest && it.getJSONObject("body").getString("k") == "party" }
-            ?.let { Toast.makeText(context, "${it.getString("name")} ชวนคุณดูด้วยกัน", Toast.LENGTH_LONG).show() }
-        newest = maxOf(newest, mail.maxOfOrNull { it.getLong("id") } ?: 0)
+        val first = !prefs(context).contains("told_mail")
+        news(context, json ?: return).let { (letters, _) ->
+            if (!first) letters.firstOrNull { it.getJSONObject("body").getString("k") == "party" }?.let { Toast.makeText(context, "${it.getString("name")} ชวนคุณดูด้วยกัน", Toast.LENGTH_LONG).show() }
+        }
+    }
+
+    private fun prefs(c: Context) = c.getSharedPreferences("waku", Context.MODE_PRIVATE)
+    fun enabled(c: Context) = prefs(c).getBoolean("notify_friends", true)
+    fun enable(c: Context, on: Boolean) { prefs(c).edit().putBoolean("notify_friends", on).apply(); schedule(c) }
+
+    /** The letters and requests the user has not been told of, on the screen or by a notification; now they are. */
+    private fun news(c: Context, all: JSONObject): Pair<List<JSONObject>, List<JSONObject>> {
+        val p = prefs(c)
+        val (mail, asked) = all.optJSONArray("mail").objects() to all.optJSONArray("asked").objects()
+        val (letter, people) = p.getLong("told_mail", 0) to p.getStringSet("told_asked", null).orEmpty()
+        p.edit().putLong("told_mail", maxOf(letter, mail.maxOfOrNull { it.getLong("id") } ?: 0)).putStringSet("told_asked", asked.map { it.getString("username") }.toSet()).apply()
+        return mail.filter { it.getLong("id") > letter } to asked.filter { it.getString("username") !in people }
+    }
+
+    /** Every 15 minutes (the least Android allows) while signed in and switched on. */
+    private fun schedule(c: Context) {
+        val wm = WorkManager.getInstance(c)
+        if (Me.json == null || !enabled(c)) { wm.cancelUniqueWork("friends"); return }
+        wm.enqueueUniquePeriodicWork(
+            "friends", ExistingPeriodicWorkPolicy.KEEP,
+            PeriodicWorkRequestBuilder<Check>(15, TimeUnit.MINUTES).setConstraints(Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build()).build(),
+        )
+    }
+
+    class Check(c: Context, p: WorkerParameters) : CoroutineWorker(c, p) {
+        override suspend fun doWork(): Result {
+            val c = applicationContext
+            if (Updates.visible || Core.ask("account") == null) return Result.success() // in front it is told there
+            val all = runCatching { Core.obj("friends") }.getOrElse { if (it is CancellationException) throw it; return Result.success() }
+            val (letters, people) = news(c, all)
+            letters.forEach {
+                val b = it.getJSONObject("body")
+                val party = b.getString("k") == "party"
+                notify(c, "letter ${it.getLong("id")}", it.getString("name"), (if (party) "ชวนดูด้วยกัน " else "แนะนำ ") + b.getString("title"), if (party) null else b.getString("link"))
+            }
+            people.forEach { notify(c, "asked ${it.getString("username")}", it.getString("name"), "ส่งคำขอเป็นเพื่อน", null) }
+            return Result.success()
+        }
+    }
+
+    /** `link`: the show it opens; else the friends page. */
+    private fun notify(c: Context, tag: String, title: String, text: String, link: String?) {
+        if (Build.VERSION.SDK_INT >= 33 && ContextCompat.checkSelfPermission(c, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) return
+        val nm = c.getSystemService(NotificationManager::class.java)
+        nm.createNotificationChannel(NotificationChannel("friends", "เพื่อน", NotificationManager.IMPORTANCE_DEFAULT))
+        fun open(id: Int, link: String?) = PendingIntent.getActivity(
+            c, id, if (link != null) Intent(Intent.ACTION_VIEW, Uri.parse(link)).setPackage(c.packageName) else Intent(c, MainActivity::class.java).putExtra(OPEN, true),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
+        val base = NotificationCompat.Builder(c, "friends").setSmallIcon(android.R.drawable.stat_notify_chat).setAutoCancel(true).setGroup("friends")
+        nm.notify(tag, 2, base.setContentTitle(title).setContentText(text).setContentIntent(open(tag.hashCode(), link)).build())
+        // several together are one group: Android's own would only open the app
+        nm.notify(3, base.setContentTitle("เพื่อน").setContentText(null).setContentIntent(open(3, null)).setGroupSummary(true).setGroupAlertBehavior(NotificationCompat.GROUP_ALERT_CHILDREN).build())
     }
 
     /** Tells friends what is on; no episode: nothing. Goes on when the player has closed. */

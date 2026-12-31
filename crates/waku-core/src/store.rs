@@ -395,6 +395,13 @@ impl Library {
         picked.unwrap_or(if self.history.iter().any(|h| h.card.url == url) { "watching" } else { "plan" })
     }
 
+    /// Every show the user watched or saved (page, title), most recent first, without the sources `skip` names.
+    pub fn known_shows(&self, skip: impl Fn(&str) -> bool) -> Vec<(String, String)> {
+        let mut seen = std::collections::HashSet::new();
+        let cards = self.history.iter().map(|h| &h.card).chain(&self.my_list);
+        cards.filter(|c| !skip(&c.source) && seen.insert(&c.url)).map(|c| (c.url.clone(), c.title.clone())).collect()
+    }
+
     /// The user's groups of My List shows (name, page addresses), in the order they were made.
     pub fn groups(&self) -> Vec<(String, Vec<String>)> {
         let mut all: Vec<_> = self.notes.iter().filter_map(|(k, n)| Some((k.strip_prefix("group:")?, n.value.as_object()?))).collect();

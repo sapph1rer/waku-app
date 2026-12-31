@@ -15,6 +15,7 @@ pub mod profile;
 pub mod friends;
 pub mod party;
 pub mod relay;
+pub mod release;
 pub mod share;
 pub mod stats;
 pub mod source;

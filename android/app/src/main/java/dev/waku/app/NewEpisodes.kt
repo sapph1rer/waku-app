@@ -32,7 +32,7 @@ object NewEps {
 
     private fun prefs(c: Context) = c.getSharedPreferences("waku", Context.MODE_PRIVATE)
     fun enabled(c: Context) = prefs(c).getBoolean("notify_new", true)
-    fun enable(c: Context, on: Boolean) { prefs(c).edit().putBoolean("notify_new", on).apply(); schedule(c) }
+    fun enable(c: Context, on: Boolean) { prefs(c).edit().putBoolean("notify_new", on).apply() }
 
     fun latest(episodes: List<JSONObject>): Int = episodes.maxOfOrNull { it.optDouble("num", 0.0).takeIf { n -> !n.isNaN() }?.toInt() ?: 0 } ?: 0
 
@@ -78,11 +78,9 @@ object NewEps {
         )
     }
 
-    /** A check every six hours while the switch is on. */
+    /** Every six hours: new episodes while the switch is on, and a newer version of the app. */
     fun schedule(c: Context) {
-        val wm = WorkManager.getInstance(c)
-        if (!enabled(c)) { wm.cancelUniqueWork("new_eps"); return }
-        wm.enqueueUniquePeriodicWork(
+        WorkManager.getInstance(c).enqueueUniquePeriodicWork(
             "new_eps", ExistingPeriodicWorkPolicy.KEEP,
             PeriodicWorkRequestBuilder<Check>(6, TimeUnit.HOURS).setConstraints(Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build()).build(),
         )
@@ -90,6 +88,7 @@ object NewEps {
 
     class Check(c: Context, p: WorkerParameters) : CoroutineWorker(c, p) {
         override suspend fun doWork(): Result {
+            runCatching { Updates.tell(applicationContext) }
             if (!enabled(applicationContext)) return Result.success()
             runCatching { Core.ask("sync") } // seen on another device: nothing to tell
             return runCatching { scan(applicationContext, true) }.fold({ Result.success() }, { if (it is CancellationException) throw it; Result.retry() })

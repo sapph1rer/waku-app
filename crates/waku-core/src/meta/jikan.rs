@@ -8,6 +8,14 @@ use std::time::Duration;
 
 const GAP: Duration = Duration::from_millis(450); // 3 requests / second
 
+/// Quick: on some networks the address never answers, and a request waits long for that.
+pub fn reachable() -> Result<()> {
+    use std::net::ToSocketAddrs;
+    let a = ("api.jikan.moe", 443).to_socket_addrs()?.find(|a| a.is_ipv4()).ok_or_else(|| anyhow::anyhow!("Connect: no address"))?;
+    std::net::TcpStream::connect_timeout(&a, std::time::Duration::from_secs(2))?;
+    Ok(())
+}
+
 pub fn episodes(http: &Http, mal_id: u64) -> Result<Vec<EpMeta>> {
     let mut all = vec![];
     for page in 1..=15 {

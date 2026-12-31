@@ -363,6 +363,9 @@ impl WakuApp {
     /// Host / join dialog, and the floating room panel while in a party.
     pub fn party_ui(&mut self, ctx: &egui::Context) {
         self.party_tick();
+        if self.mini.is_some() {
+            return; // no room for it: the small window is only the video
+        }
         if self.party.is_some() {
             self.party_panel(ctx);
             return;

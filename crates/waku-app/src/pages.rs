@@ -338,6 +338,24 @@ impl WakuApp {
                     ui.add_space(18.0);
                 }
 
+                self.find_recommended();
+                let recommended = self.recommended.clone();
+                if !recommended.is_empty() {
+                    section_title(ui, tr("Recommended for You", "แนะนำสำหรับคุณ"));
+                    let english = self.settings.language != "th";
+                    let mut pick = None;
+                    card_row(ui, "recommended", &recommended, |ui, m| {
+                        let sub = m.score.map(|s| format!("★ {:.1}", s as f32 / 10.0)).unwrap_or_default();
+                        if widgets::anime_card(ui, &mut self.images, &crate::discover::meta_card(m, english), "", &sub).clicked() {
+                            pick = m.title_romaji.clone().or(m.title_english.clone());
+                        }
+                    });
+                    if let Some(t) = pick {
+                        self.find_title(&t);
+                    }
+                    ui.add_space(18.0);
+                }
+
                 let ids: Vec<String> = self
                     .mgr
                     .sources()

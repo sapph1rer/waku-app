@@ -302,9 +302,26 @@ pub fn latin_part(title: &str) -> String {
 pub fn season_of(title: &str) -> Option<u32> {
     static RE: OnceLock<Regex> = OnceLock::new();
     let re = RE.get_or_init(|| {
-        Regex::new(r"(?i)(?:season|ภาค|ซีซั่น|\bs)\s*(\d{1,2})\b|(\d)(?:st|nd|rd|th)\s+season")
+        Regex::new(r"(?i)(?:season|ภาค|ซีซั่น|\bss?)\s*(\d{1,2})\b|(\d)(?:st|nd|rd|th)\s+season")
             .unwrap()
     });
+    let c = re.captures(title)?;
+    c.get(1).or(c.get(2))?.as_str().parse().ok()
+}
+
+/// Like `season_of`; a bare number after the Latin name counts too ("Black Clover 2 …").
+pub fn season_number(title: &str) -> Option<u32> {
+    season_of(title).or_else(|| {
+        static RE: OnceLock<Regex> = OnceLock::new();
+        let re = RE.get_or_init(|| Regex::new(r"^[\x00-\x7F]*?[A-Za-z]\s+(\d)\b(?:\s|$)").unwrap());
+        re.captures(title).and_then(|c| c[1].parse().ok())
+    })
+}
+
+/// "Part 2", "2nd Cour", "พาร์ท 2": which part of a season.
+pub fn part_of(title: &str) -> Option<u32> {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| Regex::new(r"(?i)(?:\bpart|\bcour|พาร์ท|พาร์ต)\s*(\d)\b|(\d)(?:st|nd|rd|th)\s+(?:part|cour)").unwrap());
     let c = re.captures(title)?;
     c.get(1).or(c.get(2))?.as_str().parse().ok()
 }
@@ -316,15 +333,7 @@ pub fn same_show(a: &str, b: &str) -> bool {
     if norm(a) == norm(b) {
         return true;
     }
-    // a bare trailing number after the Latin name is a season too ("Black Clover 2 …")
-    let season = |t: &str| {
-        season_of(t).or_else(|| {
-            static RE: OnceLock<Regex> = OnceLock::new();
-            let re = RE.get_or_init(|| Regex::new(r"^[\x00-\x7F]*?[A-Za-z]\s+(\d)\b(?:\s|$)").unwrap());
-            re.captures(t).and_then(|c| c[1].parse().ok())
-        })
-    };
-    season(a).unwrap_or(1) == season(b).unwrap_or(1) && title_similarity(a, b) >= 0.62
+    season_number(a).unwrap_or(1) == season_number(b).unwrap_or(1) && title_similarity(a, b) >= 0.62
 }
 
 #[cfg(test)]

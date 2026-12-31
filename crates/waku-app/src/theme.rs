@@ -175,13 +175,14 @@ fn setup_fonts(ctx: &egui::Context) {
 
     f.font_data.insert("body".into(), body.into());
     f.families.entry(FontFamily::Proportional).or_default().insert(0, "body".into());
+    // (without this they sit above the line: Mitr leaves more room over its letters than these fonts do)
+    let low = egui::FontTweak { y_offset_factor: 0.2, ..Default::default() };
     if let Some(c) = cjk {
         f.font_data
-            .insert("cjk".into(), FontData::from_owned(c).into());
-        f.families
-            .entry(FontFamily::Proportional)
-            .or_default()
-            .push("cjk".into());
+            .insert("cjk".into(), FontData::from_owned(c).tweak(low).into());
+        // signs like ● in titles: Hack's (egui's own) are as big as the letters, the Japanese font's fill a whole square
+        let stack = f.families.entry(FontFamily::Proportional).or_default();
+        stack.extend(["Hack".into(), "cjk".into()]);
     }
 
     // bold family: bold face first, then the whole proportional stack as fallback

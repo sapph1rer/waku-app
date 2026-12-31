@@ -203,6 +203,11 @@ pub struct Http {
 
 impl Http {
     pub fn new(timeout_secs: u64) -> Result<Self> {
+        Ok(Self { c: Self::client(timeout_secs, None)? })
+    }
+
+    /// `via`: these addresses for this host, instead of the system's order.
+    fn client(timeout_secs: u64, via: Option<(&str, &[std::net::SocketAddr])>) -> Result<Client> {
         let mut h = HeaderMap::new();
         h.insert(USER_AGENT, HeaderValue::from_static(UA));
         h.insert(ACCEPT_LANGUAGE, HeaderValue::from_static("th,en;q=0.8"));
@@ -212,13 +217,15 @@ impl Http {
                 "text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8",
             ),
         );
-        let c = Client::builder()
+        let mut b = Client::builder()
             .default_headers(h)
             .cookie_store(true)
             .timeout(Duration::from_secs(timeout_secs))
-            .connect_timeout(Duration::from_secs(10))
-            .build()?;
-        Ok(Self { c })
+            .connect_timeout(Duration::from_secs(10));
+        if let Some((host, addrs)) = via {
+            b = b.resolve_to_addrs(host, addrs);
+        }
+        Ok(b.build()?)
     }
 
     pub fn get(&self, url: &str, referer: Option<&str>) -> Result<String> {
@@ -407,7 +414,7 @@ impl Http {
 
     /// JSON API GET (metadata providers). 429 is retried after the server's Retry-After.
     pub fn get_json(&self, url: &str, headers: &[(&str, &str)]) -> Result<serde_json::Value> {
-        self.json_call(url, |c| {
+        self.json_call(url, 8, |c| {
             let mut r = c.get(url);
             for (k, v) in headers {
                 r = r.header(*k, *v);
@@ -418,48 +425,72 @@ impl Http {
 
     /// JSON API POST (AniList GraphQL).
     pub fn post_json(&self, url: &str, body: &serde_json::Value) -> Result<serde_json::Value> {
-        self.json_call(url, |c| {
-            c.post(url).header("Accept", "application/json").timeout(Duration::from_secs(15)).json(body)
+        // it answers in half a second: waiting longer for an address that is silent only delays asking the next one
+        self.json_call(url, 5, |c| {
+            c.post(url).header("Accept", "application/json").json(body)
         })
     }
 
     /// POST raw bytes (an image …) and read JSON back.
     pub fn post_bytes_json(&self, url: &str, content_type: &str, body: Vec<u8>) -> Result<serde_json::Value> {
-        self.json_call(url, |c| {
-            c.post(url).header("Accept", "application/json").header("Content-Type", content_type).timeout(Duration::from_secs(60)).body(body.clone())
+        self.json_call(url, 60, |c| {
+            c.post(url).header("Accept", "application/json").header("Content-Type", content_type).body(body.clone())
         })
     }
 
     fn json_call(
         &self,
         url: &str,
+        first_secs: u64,
         build: impl Fn(&Client) -> reqwest::blocking::RequestBuilder,
     ) -> Result<serde_json::Value> {
+        let host = host_of(url);
         for attempt in 0..3u64 {
-            let resp = match build(&self.c).send() {
-                // a connection that went stale or stalled: a new request usually answers at once
-                Err(e) if attempt == 0 && (e.is_timeout() || e.is_connect() || e.is_request()) => continue,
+            let detour = DETOUR.lock().ok().and_then(|d| d.iter().find(|x| x.0 == host && x.2.elapsed().as_secs() < 1800).map(|x| x.1.clone()));
+            let sent = build(detour.as_ref().unwrap_or(&self.c)).timeout(Duration::from_secs(first_secs * (attempt + 1))).send().and_then(|r| {
+                let (status, retry) = (r.status(), r.headers().get("retry-after").cloned());
+                Ok((status, retry, r.text()?))
+            });
+            let (st, retry, text) = match sent {
+                // a stale connection, or an address of the host that does not answer from here (one of
+                // Cloudflare's, now and then): ask again, at the host's next address
+                Err(e) if attempt == 0 => {
+                    note(&format!("{host}: {e}; trying another address"));
+                    take_detour(&host);
+                    continue;
+                }
                 r => r.with_context(|| format!("request {url}"))?,
             };
-            let st = resp.status();
             if st.as_u16() == 429 {
-                let wait = resp
-                    .headers()
-                    .get("retry-after")
-                    .and_then(|v| v.to_str().ok())
-                    .and_then(|v| v.trim().parse::<u64>().ok())
+                let wait = retry
+                    .and_then(|v| v.to_str().ok()?.trim().parse::<u64>().ok())
                     .unwrap_or(4 + attempt * 4)
                     .min(30);
                 std::thread::sleep(Duration::from_secs(wait));
                 continue;
             }
-            let text = resp.text()?;
             if !st.is_success() && !text.trim_start().starts_with('{') {
                 bail!("{url} -> HTTP {st}");
             }
             return serde_json::from_str(&text).with_context(|| format!("{url}: bad JSON"));
         }
         bail!("{url}: rate limited (HTTP 429)")
+    }
+}
+
+/// Hosts whose first address did not answer, with a client for their other ones; for half an hour.
+static DETOUR: std::sync::Mutex<Vec<(String, Client, std::time::Instant)>> = std::sync::Mutex::new(Vec::new());
+
+fn take_detour(host: &str) {
+    use std::net::ToSocketAddrs;
+    let mut addrs: Vec<_> = (host, 443).to_socket_addrs().map(|a| a.filter(|a| a.is_ipv4()).collect()).unwrap_or_default();
+    if addrs.len() < 2 {
+        return;
+    }
+    addrs.rotate_left(1);
+    if let (Ok(c), Ok(mut d)) = (Http::client(25, Some((host, &addrs))), DETOUR.lock()) {
+        d.retain(|x| x.0 != host);
+        d.push((host.to_string(), c, std::time::Instant::now()));
     }
 }
 

@@ -290,12 +290,7 @@ impl WakuApp {
             });
         }
         if let Some(m) = pick {
-            // find it on the sources (the romaji title matches Thai sites best)
-            let q = m.title_romaji.clone().or(m.title_english.clone()).unwrap_or_default();
-            self.search_box = q.clone();
-            self.remember_search(&q);
-            self.run_search(&q);
-            self.go(crate::app::Page::Search);
+            self.find_title(&m.title_romaji.or(m.title_english).unwrap_or_default());
         }
     }
 }

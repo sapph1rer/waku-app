@@ -10,8 +10,9 @@ use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use waku_core::account::{self, Account};
 use waku_core::http::{Browser, Sniffed};
 use waku_core::party::{Act, Now, Room, Wire};
+use waku_core::release::{self, Release};
 use waku_core::{relay, share};
-use waku_core::meta::{self, MetaStore, anilist, aniskip};
+use waku_core::meta::{self, MetaStore, anilist, aniskip, parts};
 use waku_core::store::{Library, Settings};
 use waku_core::{AnimeCard, AnimeDetail, Episode, SourceManager, Stream, StreamRank};
 
@@ -88,6 +89,10 @@ impl Browser for WebView {
 static MANAGER: RwLock<Option<Arc<SourceManager>>> = RwLock::new(None);
 static LIBRARY: OnceLock<Mutex<Library>> = OnceLock::new();
 static METAS: OnceLock<Mutex<MetaStore>> = OnceLock::new();
+
+/// The newer version found last, and how far its download is.
+static UPDATE: Mutex<Option<Release>> = Mutex::new(None);
+static UPDATE_PROGRESS: Mutex<(u64, u64)> = Mutex::new((0, 0));
 
 /// The watch party this phone is in, and what its members said since the last look.
 static PARTY: Mutex<Option<(Room, relay::Relay, std::sync::mpsc::Receiver<Wire>)>> = Mutex::new(None);
@@ -257,10 +262,13 @@ fn dispatch(op: &str, a: &Value) -> Result<Value> {
             let (title, url, eps): (String, String, u32) = (arg(a, "title")?, arg(a, "url")?, arg(a, "eps")?);
             let cached = metas().get(&url, &title).filter(|m| !m.stale(meta::now())).cloned();
             let m = match cached {
-                Some(m) => m,
-                None => {
+                Some(m) if m.anizip || !m.matched => m,
+                known => {
                     let http = mgr()?;
-                    let m = meta::identify(http.http(), &title, &url, eps)?;
+                    let m = match known {
+                        Some(m) => m, // looked up for the recommendations: without episode names yet
+                        None => meta::identify(http.http(), &title, &url, eps)?,
+                    };
                     let m = meta::enrich(http.http(), m);
                     let mut store = metas();
                     store.set(&url, &title, m.clone());
@@ -269,6 +277,34 @@ fn dispatch(op: &str, a: &Value) -> Result<Value> {
                 }
             };
             json!(m)
+        }
+        // the season menu of a page: `id` its AniList entry (null: only the page's own seasons)
+        "parts" => {
+            let (id, seasons): (Option<u64>, Vec<u32>) = (arg(a, "id")?, arg(a, "seasons")?);
+            let items = match id.map(|id| parts::franchise(mgr()?.http(), id)).transpose() {
+                Err(e) if seasons.len() < 2 => return Err(e),
+                r => r.ok().flatten().unwrap_or_default(), // the page's own seasons at least
+            };
+            json!(parts::choices(&items, id, &seasons))
+        }
+        // the page of another part: {card, season}, null when no source has it
+        "findPart" => {
+            let m = mgr()?;
+            let items = parts::franchise(m.http(), arg(a, "id")?)?;
+            json!(m.find_part(&str_of(a, "source"), &items, arg(a, "part")?).map(|(card, season)| json!({"card": card, "season": season})))
+        }
+        // shows to watch next, from My List and History
+        "recommend" => {
+            let m = mgr()?;
+            let shows = library().known_shows(|s| m.is_adult(s));
+            let shows = { let store = metas(); shows.into_iter().map(|(u, t)| { let k = store.get(&u, &t).cloned(); (u, t, k) }).collect() };
+            let (list, looked_up) = meta::recommend::recommend(m.http(), shows)?;
+            if !looked_up.is_empty() {
+                let mut store = metas();
+                looked_up.into_iter().for_each(|(u, t, k)| store.set(&u, &t, k));
+                store.save();
+            }
+            json!(list)
         }
         "streams" => json!(mgr()?.streams(&str_of(a, "source"), &str_of(a, "url"))?.0),
         // links the player can try for one stream (a player page nobody could read is opened in the WebView)
@@ -549,6 +585,18 @@ fn dispatch(op: &str, a: &Value) -> Result<Value> {
             }
             json!(s)
         }
+        // a newer version of the app: null when there is none
+        "update" => {
+            let found = release::newest(&Settings::load().update_repo, release::App::Android, &str_of(a, "current"))?;
+            *UPDATE.lock().unwrap() = found.clone();
+            json!(found)
+        }
+        // its file, once it is downloaded and checked
+        "updateGet" => {
+            let r = UPDATE.lock().unwrap().clone().context("no update")?;
+            json!(release::download(&r, std::path::Path::new(&str_of(a, "dir")), &UPDATE_PROGRESS)?)
+        }
+        "updateProgress" => json!(*UPDATE_PROGRESS.lock().unwrap()),
         // newer scraping rules from GitHub, so a site redesign does not need a new APK
         "updateRules" => {
             let m = mgr()?;

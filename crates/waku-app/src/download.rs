@@ -201,6 +201,11 @@ impl Downloader {
         self.jobs.lock().unwrap().iter().find(|j| j.ep.url == ep_url && matches!(j.state().status, Status::Queued | Status::Resolving | Status::Downloading)).cloned()
     }
 
+    /// Is an episode being downloaded, or waiting for its turn?
+    pub fn busy(&self) -> bool {
+        self.running.load(Ordering::SeqCst)
+    }
+
     pub fn cancel(&self, id: u64) {
         if let Some(j) = self.jobs.lock().unwrap().iter().find(|j| j.id == id) {
             j.cancel.store(true, Ordering::Relaxed);

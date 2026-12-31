@@ -24,6 +24,7 @@ mod friends;
 mod i18n;
 mod images;
 mod library;
+mod mini;
 mod metaui;
 mod onair;
 mod pages;
@@ -129,7 +130,7 @@ fn main() -> eframe::Result {
         viewport: egui::ViewportBuilder::default()
             .with_title("Waku")
             .with_inner_size([1360.0, 860.0])
-            .with_min_inner_size([900.0, 600.0])
+            .with_min_inner_size(mini::NORMAL_MIN)
             .with_icon(app_icon()),
         ..Default::default()
     };

@@ -41,6 +41,8 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun take(intent: Intent) {
+        if (intent.getBooleanExtra(Updates.OPEN, false)) Updates.dismissed = false
+        if (intent.getBooleanExtra(Pals.OPEN, false)) Pals.opened = true
         Share.offer(intent.dataString ?: intent.getStringExtra(Intent.EXTRA_TEXT))
     }
 }

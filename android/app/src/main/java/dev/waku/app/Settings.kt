@@ -112,6 +112,8 @@ fun SettingsScreen(nav: Nav) {
             var notify by remember { mutableStateOf(NewEps.enabled(context)) }
             Group("การแจ้งเตือน") {
                 Toggle(Icons.Outlined.NotificationsActive, "ตอนใหม่ของเรื่องในรายการ", null, notify) { notify = it; NewEps.enable(context, it) }
+                var friends by remember { mutableStateOf(Pals.enabled(context)) }
+                if (Me.json != null) Toggle(Icons.Outlined.Group, "ข้อความและคำขอจากเพื่อน", null, friends) { friends = it; Pals.enable(context, it) }
             }
 
             Group("แหล่งที่มา") {
@@ -157,12 +159,13 @@ fun SettingsScreen(nav: Nav) {
             var status by remember { mutableStateOf<String?>(null) }
             var busy by remember { mutableStateOf(false) }
             Group("เกี่ยวกับ") {
-                Item(Icons.Outlined.SystemUpdate, "ตรวจสอบอัปเดต", if (busy) "กำลังตรวจสอบ…" else status ?: "เวอร์ชัน ${Updates.current(context)}", !busy) {
+                Item(Icons.Outlined.SystemUpdate, "ตรวจสอบอัปเดต", Updates.progress?.let { "กำลังดาวน์โหลด ${(it * 100).toInt()}%" } ?: if (busy) "กำลังตรวจสอบ…" else status ?: "เวอร์ชัน ${Updates.current(context)}", !busy) {
+                    if (Updates.progress != null) { Updates.dismissed = false; return@Item }
                     scope.launch {
                         busy = true
                         status = runCatching { Updates.run(context) }
-                            .map { if (it == null) "เป็นเวอร์ชันล่าสุดแล้ว (${Updates.current(context)})" else "มีเวอร์ชัน ${it.version} ให้อัปเดต" }
-                            .getOrElse { if (it is CancellationException) throw it; "ตรวจสอบไม่ได้: ${friendly(it.message ?: "")}" }
+                            .map { if (it == null) "เป็นเวอร์ชันล่าสุดแล้ว (${Updates.current(context)})" else "มีเวอร์ชัน ${it.getString("version")} ให้อัปเดต" }
+                            .getOrElse { if (it is CancellationException) throw it; "ตรวจสอบอัปเดตไม่ได้ โปรดลองอีกครั้ง" }
                         busy = false
                     }
                 }
