@@ -148,6 +148,12 @@ fun SettingsScreen(nav: Nav) {
                 }
             }
 
+            var wifi by remember { mutableStateOf(Downloads.wifiOnly(context)) }
+            Group("ดาวน์โหลด") {
+                Item(Icons.Outlined.DownloadForOffline, "รายการดาวน์โหลด", null) { nav.go(Route.Downloads) }
+                Toggle(Icons.Outlined.Wifi, "ดาวน์โหลดผ่าน Wi-Fi เท่านั้น", null, wifi) { wifi = it; Downloads.setWifiOnly(context, it) }
+            }
+
             Group("พื้นที่จัดเก็บ") {
                 Item(Icons.Outlined.CleaningServices, "ล้างแคช", size?.let { "%.1f MB".format(it / 1048576.0) } ?: "กำลังคำนวณ…") { clearAllCaches(context); cleared++ }
                 Item(Icons.Outlined.Cookie, "ล้างคุกกี้", null) {

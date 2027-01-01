@@ -2,7 +2,7 @@
 //! its episodes on disk, which play in the built-in player without the internet.
 
 use crate::app::WakuApp;
-use crate::download::{self, SeriesFile, Status};
+use waku_core::download::{self, SeriesFile, Status};
 use crate::i18n::{self, tr};
 use crate::trf;
 use crate::theme::*;
@@ -47,7 +47,7 @@ impl WakuApp {
         let root = self.dl_root();
         let mut n = 0;
         for e in eps {
-            if self.dl.enqueue(self.mgr.clone(), root.clone(), card.clone(), e, self.ctx.clone()) {
+            if self.dl.enqueue(self.mgr.clone(), root.clone(), card.clone(), e) {
                 n += 1;
             }
         }

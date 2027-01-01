@@ -88,6 +88,7 @@ sealed interface Route {
     data object Summary : Route
     data object Friends : Route
     data object Party : Route
+    data object Downloads : Route
     class Search(val query: String, val fallback: String? = null) : Route // not data: each visit starts fresh
     data class Detail(val card: JSONObject, val from: String? = null, val season: Int = -1) : Route // from: the poster it opened from
     data class Play(val detail: JSONObject, val episodes: List<JSONObject>, val index: Int, val from: Long = -1) : Route // from: ms, -1 = where it was left
@@ -135,6 +136,7 @@ fun WakuApp() {
         Share.pending = null
     }
     LaunchedEffect(Pals.opened) { if (Pals.opened) { if (nav.stack.last() != Route.Friends) nav.go(Route.Friends); Pals.opened = false } }
+    LaunchedEffect(Downloads.opened) { if (Downloads.opened) { if (nav.stack.last() != Route.Downloads) nav.go(Route.Downloads); Downloads.opened = false } }
     // the watch party went to another show
     LaunchedEffect(Party.pending) {
         val act = Party.pending ?: return@LaunchedEffect
@@ -144,7 +146,7 @@ fun WakuApp() {
     UpdateDialog()
     // every time the app is opened, also from the recent apps: is there a newer release? (quietly: offline is not an error here)
     val scope = rememberCoroutineScope()
-    LifecycleEventEffect(Lifecycle.Event.ON_START) { Updates.visible = true; scope.launch { runCatching { Updates.onOpen(context) } } }
+    LifecycleEventEffect(Lifecycle.Event.ON_START) { Updates.visible = true; scope.launch { runCatching { Downloads.resume(context) }; runCatching { Updates.onOpen(context) } } }
     // the other devices: when the app is opened or left, after the player, and every five minutes in between
     LifecycleEventEffect(Lifecycle.Event.ON_STOP) { Updates.visible = false; Me.syncLater() }
     val playing = nav.stack.last() is Route.Play
@@ -182,6 +184,7 @@ fun WakuApp() {
                 Route.Summary -> SummaryScreen(nav)
                 Route.Friends -> FriendsScreen(nav)
                 Route.Party -> PartyScreen(nav)
+                Route.Downloads -> DownloadsScreen(nav)
                 is Route.Search -> SearchScreen(nav, route)
                 is Route.Detail -> DetailScreen(nav, route.card, route.from, route.season)
                 is Route.Play -> PlayerScreen(nav, route)
@@ -233,6 +236,7 @@ private fun Tabs(nav: Nav) {
                         else Text(tabs[t].name, title, fontSize = 26.sp, lineHeight = 36.sp, fontWeight = FontWeight.Bold)
                         if (Incognito.on) IconButton({ nav.go(Route.Settings) }) { Icon(Icons.Outlined.VisibilityOff, "หยุดบันทึกประวัติอยู่", tint = Accent) }
                         if (t == 0) IconButton({ nav.go(Route.Party) }) { Icon(Icons.Outlined.Groups, "ดูด้วยกัน", tint = if (Party.room != null) Accent else LocalContentColor.current) }
+                        if (t == 0 || t == 2) IconButton({ nav.go(Route.Downloads) }) { Icon(Icons.Outlined.DownloadForOffline, "ดาวน์โหลด", tint = if (Downloads.active.isNotEmpty()) Accent else LocalContentColor.current) }
                         if (t != 0) IconButton({ nav.go(Route.Search("")) }) { Icon(Icons.Default.Search, "ค้นหา") }
                         IconButton({ nav.go(Route.Settings) }) { Icon(Icons.Outlined.Settings, "ตั้งค่า") }
                     }
@@ -994,6 +998,10 @@ private fun DetailScreen(nav: Nav, card: JSONObject, from: String?, opened: Int)
         }
     }
 
+    fun download(eps: List<JSONObject>) = Downloads.add(context, JSONObject(card.toString()).put("title", title).put("poster", poster ?: JSONObject.NULL), eps)
+    var picking by remember { mutableStateOf(false) }
+    if (picking) DownloadPicker(shown, { picking = false }, ::download)
+
     val down by produceState(false, source) { value = runCatching { Core.ask("isDown", "source" to source) == true }.getOrDefault(false) }
 
     Box(Modifier.fillMaxSize()) {
@@ -1088,6 +1096,7 @@ private fun DetailScreen(nav: Nav, card: JSONObject, from: String?, opened: Int)
         if (shown.isNotEmpty()) item {
             Row(Modifier.fillMaxWidth().padding(start = 20.dp, end = 12.dp, top = 12.dp), verticalAlignment = Alignment.CenterVertically) {
                 Text("ตอนทั้งหมด", fontSize = 20.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
+                IconButton({ picking = true }) { Icon(Icons.Outlined.DownloadForOffline, "ดาวน์โหลด", tint = Accent) }
                 if (shown.size > 8) TextButton({ scope.launch { list.animateScrollToItem(list.layoutInfo.totalItemsCount - 1) } }) {
                     Text("ตอนล่าสุด")
                     Icon(Icons.Default.KeyboardArrowDown, null)
@@ -1102,6 +1111,8 @@ private fun DetailScreen(nav: Nav, card: JSONObject, from: String?, opened: Int)
             val preview = info?.str("thumbnail")
             // watched to the end: dimmed
             val seen = watched(e)
+            val file = Downloads.file(epUrl)
+            val job = Downloads.job(epUrl)
             Column(Modifier.fillMaxWidth().padding(16.dp, 4.dp).appear(i).bounceClick { play(e) }.graphicsLayer { alpha = if (seen) 0.55f else 1f }
                 .clip(MaterialTheme.shapes.large).background(if (epUrl == last?.str("ep_url")) MaterialTheme.colorScheme.secondaryContainer else MaterialTheme.colorScheme.surfaceContainer)) {
                 Row(Modifier.fillMaxWidth().padding(10.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -1114,7 +1125,12 @@ private fun DetailScreen(nav: Nav, card: JSONObject, from: String?, opened: Int)
                     Column(Modifier.weight(1f).padding(start = 12.dp)) {
                         Text(e.epName(), fontWeight = FontWeight.SemiBold, color = if (epUrl == last?.str("ep_url")) Accent else Color.Unspecified)
                         name?.let { Text(it, color = Muted, fontSize = 12.sp, maxLines = 2, overflow = TextOverflow.Ellipsis) }
-                        val facts = listOfNotNull(info?.optInt("length")?.takeIf { it > 0 }?.let { "$it นาที" }, if (seen) "ดูจบแล้ว" else null)
+                        val facts = listOfNotNull(info?.optInt("length")?.takeIf { it > 0 }?.let { "$it นาที" }, if (seen) "ดูจบแล้ว" else null, when {
+                            file != null -> "ดาวน์โหลดแล้ว"
+                            job == null -> null
+                            Downloads.failed(job) -> "ดาวน์โหลดไม่สำเร็จ"
+                            else -> Downloads.part(job)?.let { "ดาวน์โหลด ${(it * 100).toInt()}%" } ?: "รอดาวน์โหลด"
+                        })
                         if (facts.isNotEmpty()) Text(facts.joinToString(" · "), color = Muted, fontSize = 12.sp)
                     }
                     Box {
@@ -1122,6 +1138,8 @@ private fun DetailScreen(nav: Nav, card: JSONObject, from: String?, opened: Int)
                         IconButton({ menu = true }) { Icon(Icons.Default.MoreVert, "ตัวเลือกของ ${e.epName()}", tint = Muted) }
                         DropdownMenu(menu, { menu = false }) {
                             val at = track.indexOf(e)
+                            if (job != null && !Downloads.failed(job)) DropdownMenuItem({ Text("ยกเลิกดาวน์โหลด") }, { menu = false; Downloads.cancel(job) })
+                            else if (file == null) DropdownMenuItem({ Text("ดาวน์โหลด") }, { menu = false; download(listOf(e)) })
                             DropdownMenuItem({ Text("ทำเครื่องหมายว่าดูถึงตอนนี้") }, { menu = false; mark(track.take(at + 1), true, e) })
                             DropdownMenuItem({ Text(if (seen) "ทำเครื่องหมายว่ายังไม่ได้ดู" else "ทำเครื่องหมายว่าดูแล้ว") }, { menu = false; mark(listOf(e), !seen) })
                             if (track.any(::watched)) DropdownMenuItem({ Text("ล้างเครื่องหมายทั้งหมด") }, { menu = false; mark(track, false) })

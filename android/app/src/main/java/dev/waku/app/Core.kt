@@ -24,7 +24,7 @@ object Core {
         args.forEach { (k, v) -> a.put(k, v ?: JSONObject.NULL) }
         val t0 = System.currentTimeMillis()
         val r = JSONObject(call(op, a.toString()))
-        if (op != "party") Log.i("waku", "core $op ${a.optString("source")} ${System.currentTimeMillis() - t0} ms ${r.optString("error").take(300)}")
+        if (op != "party" && op != "dl") Log.i("waku", "core $op ${a.optString("source")} ${System.currentTimeMillis() - t0} ms ${r.optString("error").take(300)}")
         if (r.has("error")) throw RuntimeException(r.getString("error"))
         r.opt("ok").takeIf { it != JSONObject.NULL }
     }

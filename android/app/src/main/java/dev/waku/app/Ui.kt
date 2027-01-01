@@ -250,6 +250,8 @@ object Groups {
 fun friendly(raw: String): String {
     val t = raw.lowercase()
     return when {
+        "no space left" in t -> "พื้นที่จัดเก็บเต็ม"
+        "no server gave" in t || "stopped early" in t || "piece " in t || "separate stream" in t || "byte ranges" in t -> "ไม่พบลิงก์ที่ดาวน์โหลดได้ โปรดลองอีกครั้งหรือเลือกแหล่งอื่น"
         "no server could be resolved" in t -> "วิดีโอของตอนนี้ไม่พร้อมใช้งาน"
         "is 18+ and" in t -> "ไม่สามารถแสดงเนื้อหา 18+ จากแหล่งนี้ได้"
         "cf-cancelled" in t -> "ต้องยืนยันตัวตนกับเว็บไซต์นี้ก่อน กดลองใหม่เพื่อดำเนินการต่อ"

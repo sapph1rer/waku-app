@@ -7,6 +7,7 @@ pub mod http;
 pub mod manager;
 pub mod media;
 pub mod browser;
+pub mod download;
 pub mod health;
 pub mod meta;
 pub mod model;

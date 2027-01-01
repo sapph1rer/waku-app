@@ -199,10 +199,11 @@ fun PlayerScreen(nav: Nav, route: Route.Play) {
             .setArtworkUri(detail.str("poster")?.let(Uri::parse)).build()
 
         /** Plays the stream until the episode ends (true) or none of its links work (false). */
-        suspend fun tryStream(st: JSONObject): Boolean {
+        suspend fun tryStream(st: JSONObject, file: String? = null): Boolean {
             val name = "${st.getString("source")} · ${st.getString("server")}"
             status = "กำลังเปิด $name"
-            val all = runCatching { Core.list("candidates", "stream" to st, "title" to detail.getString("title")) }
+            val all = if (file != null) listOf(JSONObject(st.toString()).put("url", Uri.fromFile(java.io.File(file)).toString()).put("referrer", "").put("userAgent", "").put("headers", org.json.JSONArray()).put("forceHls", false))
+            else runCatching { Core.list("candidates", "stream" to st, "title" to detail.getString("title")) }
                 .getOrElse { if (it is CancellationException) throw it; lastError = it.message ?: ""; return false }
             server = st
             links = all
@@ -224,7 +225,7 @@ fun PlayerScreen(nav: Nav, route: Route.Play) {
                 status = null
                 slept = false
                 val used = st.getString("source")
-                runCatching { Core.ask("reportSource", "source" to used, "ok" to true) }
+                if (file == null) runCatching { Core.ask("reportSource", "source" to used, "ok" to true) }
                 if (used != source && notified != "$index $used") {
                     notified = "$index $used"
                     Toast.makeText(context, "เปลี่ยนไปใช้ $used", Toast.LENGTH_LONG).show()
@@ -248,6 +249,8 @@ fun PlayerScreen(nav: Nav, route: Route.Play) {
         status = "กำลังโหลด ${ep.epName()}…"
         var done = false
         forced?.let { done = tryStream(it) }
+        // on the phone already; the sites only when the file does not play
+        if (forced == null) Downloads.file(ep.getString("url"))?.let { done = tryStream(JSONObject().put("source", source).put("server", "ดาวน์โหลดแล้ว"), it.getString("path")) }
         // links read from the page first; the hidden browser takes up to 25 s a server, so only two of those
         suspend fun tryAll(list: List<JSONObject>): Boolean {
             val (direct, slow) = list.partition { it.optString("rank") == "Direct" }

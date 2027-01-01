@@ -6,10 +6,12 @@ use jni::objects::{GlobalRef, JClass, JObject, JString, JValue};
 use jni::sys::jstring;
 use jni::{JNIEnv, JavaVM};
 use serde_json::{Value, json};
+use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use waku_core::account::{self, Account};
 use waku_core::http::{Browser, Sniffed};
 use waku_core::party::{Act, Now, Room, Wire};
+use waku_core::download::{self, Downloader, Status};
 use waku_core::release::{self, Release};
 use waku_core::{relay, share};
 use waku_core::meta::{self, MetaStore, anilist, aniskip, parts};
@@ -89,6 +91,43 @@ impl Browser for WebView {
 static MANAGER: RwLock<Option<Arc<SourceManager>>> = RwLock::new(None);
 static LIBRARY: OnceLock<Mutex<Library>> = OnceLock::new();
 static METAS: OnceLock<Mutex<MetaStore>> = OnceLock::new();
+
+/// Where the app keeps its files.
+static DIR: OnceLock<std::path::PathBuf> = OnceLock::new();
+
+fn downloads_dir() -> std::path::PathBuf {
+    DIR.get().cloned().unwrap_or_default().join("downloads")
+}
+
+/// The episode downloads. Held until the phone's download service says that it is running, so nothing is fetched
+/// behind the user's back; what was still waiting when the app was closed is in `queue.json`.
+fn downloads() -> Result<&'static Arc<Downloader>> {
+    static D: OnceLock<Arc<Downloader>> = OnceLock::new();
+    let m = mgr()?;
+    Ok(D.get_or_init(|| {
+        let d = Downloader::new(download::Host { playlist: hlsproxy::decode_playlist, ts_start: hlsproxy::ts_start, changed: Arc::new(|| ()), index: true });
+        d.hold.store(true, Relaxed);
+        let root = downloads_dir();
+        // what a closed app left half-way
+        for f in std::fs::read_dir(&root).into_iter().flatten().flatten().filter_map(|s| std::fs::read_dir(s.path()).ok()).flatten().flatten() {
+            if f.path().extension().is_some_and(|x| x == "part") {
+                let _ = std::fs::remove_file(f.path());
+            }
+        }
+        let left: Vec<(AnimeCard, Episode)> = std::fs::read(root.join("queue.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        for (card, ep) in left {
+            d.enqueue(m.clone(), root.clone(), card, ep);
+        }
+        d
+    }))
+}
+
+/// Remembers what is not downloaded yet.
+fn keep_queue(d: &Downloader) -> Result<()> {
+    let left: Vec<_> = d.jobs.lock().unwrap().iter().filter(|j| j.active()).map(|j| json!([j.card, j.ep])).collect();
+    std::fs::create_dir_all(downloads_dir())?;
+    Ok(std::fs::write(downloads_dir().join("queue.json"), json!(left).to_string())?)
+}
 
 /// The newer version found last, and how far its download is.
 static UPDATE: Mutex<Option<Release>> = Mutex::new(None);
@@ -315,21 +354,11 @@ fn dispatch(op: &str, a: &Value) -> Result<Value> {
                 st = mgr()?.deepen(&st).context("no video found on the player page")?;
             }
             let title = str_of(a, "title");
-            // a video host behind Cloudflare wants its own session, not the one of the page that embeds it
-            let session = |mut c: waku_core::player::Candidate| {
-                if !c.headers.iter().any(|h| h.to_lowercase().starts_with("cookie:"))
-                    && let Some((cookie, ua)) = waku_core::http::session_for(&c.url)
-                {
-                    c.headers.push(format!("Cookie: {cookie}"));
-                    c.user_agent = ua;
-                }
-                c
-            };
             let list: Vec<Value> = st
                 .variants
                 .iter()
                 .flat_map(|var| waku_core::player::candidates(&st, var, &title))
-                .map(session)
+                .map(waku_core::player::Candidate::with_session)
                 .map(|c| json!({
                     "url": c.url, "referrer": c.referrer, "userAgent": c.user_agent, "headers": c.headers,
                     "forceHls": c.force_hls, "height": c.height, "server": c.server, "source": c.source,
@@ -569,6 +598,76 @@ fn dispatch(op: &str, a: &Value) -> Result<Value> {
             .into_iter()
             .map(|x| json!({"kind": x.kind, "start": x.start, "end": x.end}))
             .collect::<Vec<_>>()),
+        // episodes to keep on the phone: `eps` of `card`
+        "dlAdd" => {
+            let d = downloads()?;
+            let card: AnimeCard = arg(a, "card")?;
+            for ep in arg::<Vec<Episode>>(a, "eps")? {
+                d.jobs.lock().unwrap().retain(|j| j.ep.url != ep.url || j.active()); // a new try replaces the failed one
+                d.enqueue(mgr()?, downloads_dir(), card.clone(), ep);
+            }
+            keep_queue(d)?;
+            Value::Null
+        }
+        // failed ones leave the list, the others stop
+        "dlCancel" => {
+            let (d, ids) = (downloads()?, arg::<Vec<u64>>(a, "ids")?);
+            ids.iter().for_each(|id| d.cancel(*id));
+            d.jobs.lock().unwrap().retain(|j| !ids.contains(&j.id) || matches!(j.state().status, Status::Resolving | Status::Downloading));
+            keep_queue(d)?;
+            Value::Null
+        }
+        "dlDelete" => {
+            let dir = downloads_dir().join(std::path::Path::new(&str_of(a, "dir")).file_name().context("no folder")?);
+            for file in arg::<Vec<String>>(a, "files")? {
+                download::delete_episode(&dir, &file);
+            }
+            Value::Null
+        }
+        // how the downloads stand; `hold` (when given) stops or starts them; completed ones are counted once and forgotten
+        "dl" => {
+            let d = downloads()?;
+            if let Some(on) = a["hold"].as_bool() {
+                d.hold.store(on, Relaxed);
+            }
+            let mut finished = 0;
+            d.jobs.lock().unwrap().retain(|j| {
+                let s = j.state().status;
+                finished += u32::from(s == Status::Done);
+                !matches!(s, Status::Done | Status::Cancelled)
+            });
+            let generation = d.generation.load(Relaxed);
+            static KEPT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            if KEPT.swap(generation, Relaxed) != generation {
+                keep_queue(d)?;
+            }
+            let jobs: Vec<Value> = d.jobs.lock().unwrap().iter().map(|j| {
+                let s = j.state();
+                let (status, error) = match &s.status {
+                    Status::Failed(e) => ("Failed".to_string(), Some(e.clone())),
+                    other => (format!("{other:?}"), None),
+                };
+                json!({"id": j.id, "card": j.card, "ep": j.ep, "status": status, "error": error, "done": s.done, "total": s.total, "bytes": s.bytes})
+            }).collect();
+            json!({"jobs": jobs, "generation": generation, "finished": finished})
+        }
+        // the series on the phone, without 18+ ones while those sources are off
+        "dlSeries" => {
+            let m = mgr()?;
+            let adult_on = Settings::load().adult_sources;
+            let list = download::load_all(&downloads_dir()).into_iter().filter(|(_, s)| adult_on || !m.is_adult(&s.card.source));
+            json!(list.map(|(dir, s)| {
+                let eps: Vec<Value> = s.episodes.iter().map(|e| {
+                    let (file, index) = (dir.join(&e.file), dir.join(format!("{}.m3u8", e.file)));
+                    json!({
+                        "season": e.season, "num": e.num, "label": e.label, "dub": e.dub, "url": e.source_url,
+                        "file": e.file, "bytes": e.bytes, "path": if index.exists() { index } else { file },
+                    })
+                }).collect();
+                let picture = Some(dir.join(download::POSTER)).filter(|p| p.exists());
+                json!({"dir": dir.file_name().map(|n| n.to_string_lossy()), "card": s.card, "picture": picture, "episodes": eps})
+            }).collect::<Vec<_>>())
+        }
         "clearSessions" => {
             waku_core::http::clear_sessions();
             Value::Null
@@ -618,6 +717,7 @@ pub extern "system" fn Java_dev_waku_app_Core_init(mut env: JNIEnv, _: JClass, d
     if let Some(s) = std::env::var("WAKU_UTC_OFFSET").ok().and_then(|s| s.parse().ok()) {
         waku_core::stats::UTC_OFFSET.store(s, std::sync::atomic::Ordering::Relaxed);
     }
+    let _ = DIR.set(std::path::PathBuf::from(&dir));
     // SAFETY: called once from Application.onCreate, before any of our threads exist
     unsafe {
         std::env::set_var("XDG_CONFIG_HOME", format!("{dir}/config"));

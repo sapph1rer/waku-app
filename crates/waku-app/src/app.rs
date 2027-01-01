@@ -320,9 +320,9 @@ pub struct WakuApp {
     pub view: Option<crate::playerview::ViewState>,
 
     // downloads
-    pub dl: Arc<crate::download::Downloader>,
+    pub dl: Arc<waku_core::download::Downloader>,
     /// series on disk (reloaded when a download finishes / the page opens), the one opened
-    pub dl_list: Vec<(std::path::PathBuf, crate::download::SeriesFile)>,
+    pub dl_list: Vec<(std::path::PathBuf, waku_core::download::SeriesFile)>,
     pub dl_gen: u64,
     pub dl_open: Option<std::path::PathBuf>,
     /// sources being tested on the Source health page
@@ -469,7 +469,15 @@ impl WakuApp {
             sched_filter: 0,
             sched_mine: false,
             view: None,
-            dl: Default::default(),
+            dl: waku_core::download::Downloader::new(waku_core::download::Host {
+                playlist: rmp_core::hlsproxy::decode_playlist,
+                ts_start: rmp_core::hlsproxy::ts_start,
+                changed: {
+                    let ctx = cc.egui_ctx.clone();
+                    Arc::new(move || ctx.request_repaint_after(std::time::Duration::from_millis(250)))
+                },
+                index: false,
+            }),
             dl_list: Vec::new(),
             dl_gen: u64::MAX,
             dl_open: None,

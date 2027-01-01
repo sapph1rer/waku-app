@@ -98,6 +98,19 @@ pub struct Candidate {
     pub variants: Vec<(Option<u32>, String)>,
 }
 
+impl Candidate {
+    /// A video host behind Cloudflare wants its own session, not the one of the page that embeds it.
+    pub fn with_session(mut self) -> Self {
+        if !self.headers.iter().any(|h| h.to_lowercase().starts_with("cookie:"))
+            && let Some((cookie, ua)) = crate::http::session_for(&self.url)
+        {
+            self.headers.push(format!("Cookie: {cookie}"));
+            self.user_agent = ua;
+        }
+        self
+    }
+}
+
 /// Referer values to try for a stream, best first (the embedding page's origin works for most hosts).
 pub fn referers(stream: &Stream, v: &Variant) -> Vec<String> {
     let mut refs: Vec<String> = vec![origin_of(&stream.page)];

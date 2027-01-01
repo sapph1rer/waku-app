@@ -19,7 +19,6 @@ mod order;
 mod discord;
 mod party;
 mod update;
-mod download;
 mod friends;
 mod i18n;
 mod images;

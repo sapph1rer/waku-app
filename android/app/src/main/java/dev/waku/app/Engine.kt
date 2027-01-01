@@ -20,6 +20,7 @@ import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.HttpDataSource
 import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.ExoPlayer
@@ -96,7 +97,7 @@ class Engine(private val context: Context) {
         private set
     val player: ExoPlayer = ExoPlayer.Builder(context)
         .setMediaSourceFactory(
-            DefaultMediaSourceFactory(context).setDataSourceFactory(http)
+            DefaultMediaSourceFactory(context).setDataSourceFactory(DefaultDataSource.Factory(context, http)) // (files on the phone as well)
                 // one retry: a dead link should give way to the next one quickly
                 .setLoadErrorHandlingPolicy(DefaultLoadErrorHandlingPolicy(1)),
         )
@@ -156,8 +157,8 @@ class Engine(private val context: Context) {
         val source = c.getString("source")
         val headers = c.getJSONArray("headers").strings()
         val hls = c.getBoolean("forceHls") || url.lowercase().substringBefore('?').endsWith(".m3u8")
-        // HLS goes through the loopback proxy (adds the headers, cleans disguised segments)
-        val play = if (hls) Core.ask("proxy", "url" to url, "referrer" to c.getString("referrer"), "userAgent" to c.getString("userAgent"), "headers" to c.getJSONArray("headers")) as String else url
+        // HLS goes through the loopback proxy (adds the headers, cleans disguised segments); a downloaded one is clean
+        val play = if (hls && !url.startsWith("file:")) Core.ask("proxy", "url" to url, "referrer" to c.getString("referrer"), "userAgent" to c.getString("userAgent"), "headers" to c.getJSONArray("headers")) as String else url
         http.setUserAgent(c.getString("userAgent"))
         http.setDefaultRequestProperties(
             if (hls) emptyMap()
